@@ -7,6 +7,10 @@ edition = "2021"
 name = "arch_bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "attn_sandbox"
+path = "src/bin/attn_sandbox/main.rs"
+
 [dependencies]
 aideen-backbone  = { path = "../aideen-backbone", features = ["lab"] }
 aideen-training  = { path = "../aideen-training-lab", features = ["wgpu"] }
