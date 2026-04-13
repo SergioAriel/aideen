@@ -576,7 +576,7 @@ fn deq_slot_coord_unified_main(
             }
         }
         workgroupBarrier();
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 121.0;
         }
 
@@ -695,7 +695,7 @@ fn deq_slot_coord_unified_main(
             }
             workgroupBarrier();
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 151.0;
         }
 
@@ -1262,7 +1262,7 @@ fn deq_slot_coord_unified_main(
             iter = iter + 1u;
             workgroupBarrier();
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 181.0;
         }
         if (tid == 0u) {
@@ -1298,7 +1298,7 @@ fn deq_slot_coord_unified_main(
                 failed_hits_seen = failed_hits_seen + 1u;
             }
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 182.0;
         }
         workgroupBarrier();
@@ -1317,7 +1317,7 @@ fn deq_slot_coord_unified_main(
             H_hist[h_base + slot_offset + d0] = a0 * h_hist0 + (1.0 - a0) * h_star0;
             H_hist[h_base + slot_offset + d1] = a1 * h_hist1 + (1.0 - a1) * h_star1;
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 183.0;
         }
         workgroupBarrier();

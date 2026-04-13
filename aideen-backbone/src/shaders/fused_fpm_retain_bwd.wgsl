@@ -56,6 +56,7 @@ struct FpmBwdUniforms {
 @group(0) @binding(7) var<storage, read_write> fpm_minner_buf: array<f32>;
 @group(0) @binding(8) var<storage, read_write> fpm_hunit_buf: array<f32>;
 @group(0) @binding(9) var<storage, read_write> fpm_gx_buf: array<f32>;
+@group(0) @binding(10) var<storage, read>      m_in_buf: array<f32>;  // [batch*h*d] frozen M at chunk start
 
 @group(1) @binding(0) var<storage, read_write> AllWeights: array<f32>;
 
@@ -92,6 +93,9 @@ fn hstar_off(t_abs: u32, slot: u32, d: u32, h: u32) -> u32 {
 }
 fn fpm_m_off(t_abs: u32, slot: u32, d: u32, h: u32) -> u32 {
     return t_abs * h * d + slot * d;
+}
+fn m_in_off(b: u32, slot: u32, d: u32, h: u32) -> u32 {
+    return b * h * d + slot * d;
 }
 
 const WG_SIZE: u32 = 64u;
@@ -148,14 +152,18 @@ fn fused_fpm_retain_bwd_main(
 
     for (var b = 0u; b < params.batch_size; b = b + 1u) {
         let carry_base = (b * h + slot) * d;
-        var dm_new: array<f32, 8>;
-        for (var k = 0u; k < 8u; k = k + 1u) { dm_new[k] = 0.0; }
+        // Parallel forward: all tokens in the chunk saw the same frozen M_in.
+        // dm_const = ∂L/∂M_out_t = tbptt_carry / T  (each token contributes equally to MState_out).
+        // dm_accum accumulates ∂L/∂M_in = sum_t g_prev_t  (no sequential chaining within chunk).
+        let inv_T = 1.0 / max(1.0, f32(params.seq_len));
+        var dm_const: array<f32, 8>;
+        var dm_accum: array<f32, 8>;
+        for (var k = 0u; k < 8u; k = k + 1u) { dm_const[k] = 0.0; dm_accum[k] = 0.0; }
         for (var k = 0u; k < dims_per_lane; k = k + 1u) {
-            dm_new[k] = tbptt_carry_buf[carry_base + lane * dims_per_lane + k];
+            dm_const[k] = tbptt_carry_buf[carry_base + lane * dims_per_lane + k] * inv_T;
         }
 
-        for (var t_rev = 0u; t_rev < params.seq_len; t_rev = t_rev + 1u) {
-            let t = params.seq_len - 1u - t_rev;
+        for (var t = 0u; t < params.seq_len; t = t + 1u) {
             let t_abs = b * params.seq_len + t;
             let sig_base = clean_signal_off(t_abs, slot, d, h);
             let h_base = hstar_off(t_abs, slot, d, h);
@@ -190,9 +198,8 @@ fn fused_fpm_retain_bwd_main(
             for (var k = 0u; k < dims_per_lane; k = k + 1u) {
                 let dim = lane * dims_per_lane + k;
                 c[k] = 0.5 * (h_star[h_base + dim] + Scratch[sig_base + dim]);
-                if (t > 0u) {
-                    m_prev[k] = fpm_m_buf[fpm_m_off(t_abs - 1u, slot, d, h) + dim];
-                }
+                // Parallel forward: all tokens used the same frozen M_in (from m_in_buf).
+                m_prev[k] = m_in_buf[m_in_off(b, slot, d, h) + dim];
             }
 
             let local_h_sq = reduce_sum(lane, (
@@ -253,14 +260,14 @@ fn fused_fpm_retain_bwd_main(
 
             for (var k = 0u; k < dims_per_lane; k = k + 1u) {
                 let dim = lane * dims_per_lane + k;
-                shared_vec[dim] = dm_new[k];
+                shared_vec[dim] = dm_const[k];
             }
             workgroupBarrier();
 
             var local_gz = 0.0;
             for (var k = 0u; k < dims_per_lane; k = k + 1u) {
                 let dim = lane * dims_per_lane + k;
-                var g_inner = dm_new[k];
+                var g_inner = dm_const[k];
                 for (var row = 0u; row < d; row = row + 1u) {
                     g_inner = g_inner + AllWeights[wout_base + row * d + dim] * shared_vec[row];
                 }
@@ -279,7 +286,7 @@ fn fused_fpm_retain_bwd_main(
             for (var k = 0u; k < dims_per_lane; k = k + 1u) {
                 let dim = lane * dims_per_lane + k;
                 let off = fpm_m_off(t_abs, slot, d, h) + dim;
-                fpm_dm_buf[off] = dm_new[k];
+                fpm_dm_buf[off] = dm_const[k];
                 fpm_minner_buf[off] = m_inner[k];
                 fpm_hunit_buf[off] = h_unit[k];
                 fpm_gx_buf[off] = (1.0 - a[k]) * g_m_inner[k];
@@ -366,7 +373,7 @@ fn fused_fpm_retain_bwd_main(
                 } else {
                     AllWeights[wf_base + dim] -= clamp(step_wg, -clip, clip);
                 }
-                dm_new[k] = g_prev[k];
+                dm_accum[k] += g_prev[k];
             }
             if (lane == 0u) {
                 let step_bg = lr_scaled * g_raw_z / n_norm;
@@ -379,8 +386,9 @@ fn fused_fpm_retain_bwd_main(
             workgroupBarrier();
         }
 
+        // Write ∂L/∂M_in = sum_t g_prev_t as the TBPTT carry to the previous chunk.
         for (var k = 0u; k < dims_per_lane; k = k + 1u) {
-            tbptt_carry_buf[carry_base + lane * dims_per_lane + k] = dm_new[k];
+            tbptt_carry_buf[carry_base + lane * dims_per_lane + k] = dm_accum[k];
         }
         workgroupBarrier();
     }

@@ -761,9 +761,9 @@ impl GpuDeqBackend {
             ],
         });
 
-        // fpm_retain_bwd_bg0_layout: 9 bindings for the active FPM token-local backward.
-        // bindings 0-9: uniforms, h_star, scratch(signal), fpm_m_buf, AllGradients,
-        // tbptt_carry, dm_new staging, m_inner staging, h_unit staging, g_x staging.
+        // fpm_retain_bwd_bg0_layout: 11 bindings for the active FPM token-local backward.
+        // bindings 0-10: uniforms, h_star, scratch(signal), fpm_m_buf, AllGradients,
+        // tbptt_carry, dm_new staging, m_inner staging, h_unit staging, g_x staging, m_in_buf.
         let fpm_retain_bwd_bg0_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("FPM Memory Bwd BG0 Layout"),
@@ -863,6 +863,16 @@ impl GpuDeqBackend {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },
@@ -2151,6 +2161,10 @@ impl GpuDeqBackend {
                     binding: 9,
                     resource: fpm_gx_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: bridge.m_in_buf.as_entire_binding(),
+                },
             ],
         });
         let fpm_shared_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2425,6 +2439,7 @@ impl GpuDeqBackend {
         // Hist V2 keeps an explicit memory state across chunks and must reset on document boundaries.
         encoder.clear_buffer(&self.bridge.hist_ctx_buf, 0, None);
         encoder.clear_buffer(&self.bridge.mstate_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.m_in_buf, 0, None);
         // FPM/H_hist uses the same buffer (binding 11) as persistent slow memory.
         // Must reset on document boundaries — otherwise slow memory leaks across epoch boundaries.
         encoder.clear_buffer(&self.bridge.h_hist_buf, 0, None);

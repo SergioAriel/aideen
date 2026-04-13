@@ -77,6 +77,9 @@ pub struct RustDeqBridge {
     pub debug_buf: wgpu::Buffer,
     pub hist_ctx_buf: wgpu::Buffer,
     pub mstate_buf: wgpu::Buffer,
+    /// Snapshot of mstate_buf taken before the forward pass. Needed by the FPM backward because
+    /// fpm_m_reduce overwrites mstate_buf with M_out before the backward runs.
+    pub m_in_buf: wgpu::Buffer,
     pub signal_cache_buf: wgpu::Buffer,
     pub h_hist_buf: wgpu::Buffer,
     pub hist_ctx_enabled: bool,
@@ -639,6 +642,14 @@ impl RustDeqBridge {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let m_in_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM M_in Snapshot"),
+            size: mstate_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let signal_cache_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Hist V2 Signal Cache"),
             size: (max_batch_size as u64) * (max_seq_len as u64) * (d_model as u64) * 4u64,
@@ -983,6 +994,7 @@ impl RustDeqBridge {
             debug_buf,
             hist_ctx_buf,
             mstate_buf,
+            m_in_buf,
             signal_cache_buf,
             h_hist_buf,
             hist_ctx_enabled,
@@ -1419,6 +1431,13 @@ impl RustDeqBridge {
         let fpm_stage = shape.fpm_stage;
         let fpm_read_enabled = self.fpm_enabled && fpm_stage >= 2;
         let fpm_persist_enabled = self.fpm_enabled && fpm_stage >= 5;
+        // Save M_in snapshot before the forward overwrites mstate_buf via fpm_m_reduce.
+        // The FPM backward needs the frozen M at chunk start (M_in), not M_out.
+        if fpm_persist_enabled {
+            let mstate_bytes =
+                (shape.batch_size as u64) * (shape.h_slots as u64) * (shape.d_model as u64) * 4u64;
+            encoder.copy_buffer_to_buffer(&self.mstate_buf, 0, &self.m_in_buf, 0, mstate_bytes);
+        }
         let fpm_slot_stride = if fpm_read_enabled {
             let slot_stride = (shape.h_slots as u64) * (shape.d_model as u64) * 4u64;
             Some(slot_stride)
