@@ -14,6 +14,12 @@ pub struct DeqRuntimeConfig {
 
 impl DeqRuntimeConfig {
     pub fn from_env() -> Self {
+        if std::env::var("AIDEEN_NO_SLOT_ATTN").ok().as_deref() == Some("1") {
+            return Self {
+                comparison_mode: DeqComparisonMode::None,
+                residual_alpha_uniform: -2.0,
+            };
+        }
         if std::env::var("AIDEEN_DEQ_ONLY").ok().as_deref() == Some("1") {
             return Self {
                 comparison_mode: DeqComparisonMode::DeqOnly,

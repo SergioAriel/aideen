@@ -51,6 +51,7 @@ struct SpectralParams {
 pub struct RustDeqBridge {
     pub h_slots: u32,
     pub slot_coord_unified_pipeline: wgpu::ComputePipeline,
+    pub fpm_m_reduce_pipeline: wgpu::ComputePipeline,
     pub hist_v2_signal_cache_pipeline: wgpu::ComputePipeline,
     pub hist_v2_project_pipeline: wgpu::ComputePipeline,
     pub hist_v2_temporal_pipeline: wgpu::ComputePipeline,
@@ -309,6 +310,18 @@ impl RustDeqBridge {
                 },
                 cache: None,
             });
+        let fpm_m_reduce_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM M Reduce Pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &unified_shader,
+                entry_point: Some("fpm_m_reduce_main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &slot_coord_constants,
+                    zero_initialize_workgroup_memory: true,
+                },
+                cache: None,
+            });
         let hist_signal_cache_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Hist V2 Signal Cache Shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -551,9 +564,9 @@ impl RustDeqBridge {
             mapped_at_creation: false,
         });
 
-        let h_bytes = (max_batch_size as u64) * (h_slots as u64) * (d_model as u64) * 4u64;
-        // Clean DEQ core only needs the current hidden state. The old doubled allocation kept
-        // extra carry/state from the historical path, which this solve no longer uses.
+        // H_curr now has a token dimension to support parallel token dispatch:
+        // shape [batch, seq_len, h_slots, d_model] — each token workgroup has its own region.
+        let h_bytes = (max_batch_size as u64) * (max_seq_len as u64) * (h_slots as u64) * (d_model as u64) * 4u64;
         let hcurr_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("H_curr"),
             size: h_bytes,
@@ -615,9 +628,12 @@ impl RustDeqBridge {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // MState has shape [batch, h_slots, d_model] — no token dimension.
+        // All tokens in a chunk share the same MState (frozen M from previous chunk).
+        let mstate_bytes = (max_batch_size as u64) * (h_slots as u64) * (d_model as u64) * 4u64;
         let mstate_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Hist V2 MState"),
-            size: h_bytes,
+            size: mstate_bytes,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -943,6 +959,7 @@ impl RustDeqBridge {
         Self {
             h_slots,
             slot_coord_unified_pipeline,
+            fpm_m_reduce_pipeline,
             hist_v2_signal_cache_pipeline,
             hist_v2_project_pipeline,
             hist_v2_temporal_pipeline,
@@ -1442,7 +1459,8 @@ impl RustDeqBridge {
             });
             cpass.set_pipeline(&self.slot_coord_unified_pipeline);
             cpass.set_bind_group(0, &self.bind_group, &[]);
-            cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), 1);
+            // Z dimension = token_count: K tokens processed in parallel, each in its own workgroup.
+            cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), shape.token_count.max(1));
         }
         {
             if self.hist_ctx_enabled {
@@ -1468,22 +1486,17 @@ impl RustDeqBridge {
                 shape.token_count.max(1),
             );
         }
-        // FPM post-dispatch: copy each batch element's LAST-token m_new → mstate_buf.
-        // Executes after the compute pass (commands in one encoder are ordered).
+        // FPM post-dispatch: average all K token M snapshots from HistCtx → mstate_buf.
+        // With parallel token processing all tokens see the same frozen M; the averaged M
+        // across the chunk is a better representative state than any single token's snapshot.
         if fpm_persist_enabled {
-            let slot_stride = fpm_slot_stride.expect("persist requires read slot stride");
-            let last_token = (shape.token_start + shape.token_count - 1) as u64;
-            for b in 0..shape.batch_size as u64 {
-                let src_off = (b * shape.seq_len as u64 + last_token) * slot_stride;
-                let dst_off = b * slot_stride;
-                encoder.copy_buffer_to_buffer(
-                    &self.hist_ctx_buf,
-                    src_off,
-                    &self.mstate_buf,
-                    dst_off,
-                    slot_stride,
-                );
-            }
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("FPM M Reduce Pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.fpm_m_reduce_pipeline);
+            cpass.set_bind_group(0, &self.bind_group, &[]);
+            cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), 1);
         }
         encoder
     }

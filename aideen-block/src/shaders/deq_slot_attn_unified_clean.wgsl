@@ -377,9 +377,13 @@ fn deq_slot_coord_unified_main(
     let tid = lid.x;
     let batch_idx = wid.x;
     let slot_idx = wid.y;
-    if (batch_idx >= shape.batch_size || slot_idx >= shape.h_slots) { return; }
+    // wid.z = token index within the chunk (parallel token dispatch)
+    let token_idx = wid.z;
+    let global_t = shape.token_start + token_idx;
+    if (batch_idx >= shape.batch_size || slot_idx >= shape.h_slots || token_idx >= shape.token_count) { return; }
     let debug_on = shape.debug_enable != 0u;
-    if (debug_on && slot_idx == 0u && tid == 0u) {
+    // Guard debug writes to token_idx==0 to avoid races across parallel token workgroups
+    if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
         // Forward debug progress markers:
         // 101 = entered kernel, 201 = finished token loop, 901 = finalized snapshot.
         DebugLog[8] = 101.0;
@@ -393,7 +397,11 @@ fn deq_slot_coord_unified_main(
     let head_dim = min(d_model, SLOT_ATTN_HEAD_DIM);
     let total_elements = h_slots * d_model;
     let slot_offset = slot_idx * d_model;
-    let h_base = batch_idx * total_elements;
+    // H_curr is now indexed with a token dimension: [batch, seq_t, h_slots, d_model]
+    let h_base = (batch_idx * shape.seq_len + global_t) * total_elements;
+    // MState has shape [batch, h_slots, d_model] — NO token dimension.
+    // All tokens in a chunk share the same MState (M frozen during the chunk).
+    let mstate_base = batch_idx * total_elements;
     let signal_span = d_model * h_slots;
     let scratch_stride = signal_span * 3u + h_slots * h_slots;
     let wq_mat_base = aw_wq_base(d_model, h_slots) + slot_idx * d_model * d_model;
@@ -496,8 +504,8 @@ fn deq_slot_coord_unified_main(
     // Cross-slot memory read uses HistCtx[t-1] within the chunk and MState only
     // as first-token fallback / inter-chunk persistence.
     if (fpm_read_enabled && d_model == WG_SIZE * 2u) {
-        fpm_m_cache[tid]          = MState[h_base + slot_offset + tid];
-        fpm_m_cache[tid + WG_SIZE] = MState[h_base + slot_offset + tid + WG_SIZE];
+        fpm_m_cache[tid]          = MState[mstate_base + slot_offset + tid];
+        fpm_m_cache[tid + WG_SIZE] = MState[mstate_base + slot_offset + tid + WG_SIZE];
         if (tid < h_slots) {
             slot_coord_weights[tid] = 1.0 / max(1.0, f32(h_slots));
             slot_coord_prev[tid]    = slot_coord_weights[tid];
@@ -505,23 +513,24 @@ fn deq_slot_coord_unified_main(
         workgroupBarrier();
     }
 
-    for (var t = 0u; t < shape.token_count; t = t + 1u) {
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 1u) {
+    // Parallel token dispatch: global_t and token_idx come from workgroup_id.z (set at entry).
+    // Each workgroup handles exactly one token; no sequential loop over tokens.
+    {
+        let t = token_idx;  // local alias for code below that used loop variable t
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 186.0;
         }
-        let global_t = shape.token_start + t;
+        // global_t already computed at entry from workgroup_id.z
         let batch_scratch_t = (batch_idx * shape.seq_len + global_t) * scratch_stride;
         let h_base_t = (batch_idx * shape.seq_len + global_t) * total_elements;
         let signal_base = batch_scratch_t + slot_offset;
         let attn_base = batch_scratch_t + signal_span + slot_offset;
         let alpha_base = batch_scratch_t + signal_span * 2u;
         let s_in_base = (batch_idx * shape.seq_len + global_t) * d_model;
-        let use_prev_token_mem = global_t > 0u;
-        let prev_hist_base_t = select(
-            0u,
-            (batch_idx * shape.seq_len + (global_t - 1u)) * total_elements,
-            use_prev_token_mem,
-        );
+        // M is frozen for all tokens in the chunk: all read from MState (previous chunk's M).
+        // No intra-chunk M carry — tokens are independent within the chunk.
+        let use_prev_token_mem = false;
+        let prev_hist_base_t = 0u;  // unused when use_prev_token_mem = false
 
         if (d_model == WG_SIZE * 2u) {
             let d0 = tid;
@@ -606,7 +615,7 @@ fn deq_slot_coord_unified_main(
                 if (tid < h_slots * RETAIN_RANK) {
                     let ms = tid / RETAIN_RANK;
                     let r = tid % RETAIN_RANK;
-                    let mem_off = h_base + ms * d_model;
+                    let mem_off = mstate_base + ms * d_model;
                     let kmem_base = hist_base + w_k_mem_base(d_model, h_slots) + ms * d_model * RETAIN_RANK;
                     let scale_base = hist_base + hist_scale_base(d_model, h_slots) + ms * d_model;
                 let bias_base = hist_base + hist_bias_base(d_model, h_slots) + ms * d_model;
@@ -809,7 +818,7 @@ fn deq_slot_coord_unified_main(
                         var k_sq = 0.0;
                         var m_sq = 0.0;
                         var keyed_m_sq = 0.0;
-                        let mem_off = h_base + ms * d_model;
+                        let mem_off = mstate_base + ms * d_model;
                         let scale_base = hist_base + hist_scale_base(d_model, h_slots) + ms * d_model;
                         let bias_base = hist_base + hist_bias_base(d_model, h_slots) + ms * d_model;
                         for (var r = 0u; r < RETAIN_RANK; r = r + 1u) {
@@ -894,7 +903,7 @@ fn deq_slot_coord_unified_main(
                 var mem_raw0 = 0.0;
                 var mem_raw1 = 0.0;
                 for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                    let mem_off = h_base + ms * d_model;
+                    let mem_off = mstate_base + ms * d_model;
                     let hist_slot_off = prev_hist_base_t + ms * d_model;
                     let m0 = select(
                         MState[mem_off + tid],
@@ -1582,66 +1591,62 @@ fn deq_slot_coord_unified_main(
             fpm_m_cache[d1] = m_candidate1;
             workgroupBarrier();
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 184.0;
         }
         workgroupBarrier();
 
-        // Model A token-local history: once write is enabled, each token materializes its
-        // converged working memory into HistCtx so the next token in the same chunk can read it.
-        // Inter-chunk persistence remains a separate stage handled by the bridge via MState.
+        // Each token writes its own converged M snapshot to HistCtx (needed for backward).
+        // M is frozen during the chunk (no intra-chunk carry); all tokens read from MState.
+        // The bridge promotes the last token's HistCtx → MState for inter-chunk carry.
         if (fpm_write_enabled && d_model == WG_SIZE * 2u) {
             let working0 = fpm_m_cache[tid];
             let working1 = fpm_m_cache[tid + WG_SIZE];
-            // Per-token storage for the causal history snapshot and retain-gate backward.
-            // Stage 5 promotes the last token of the chunk into MState for inter-chunk carry.
             HistCtx[h_base_t + slot_offset + tid] = working0;
             HistCtx[h_base_t + slot_offset + tid + WG_SIZE] = working1;
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
             DebugLog[8] = 185.0;
         }
         workgroupBarrier();
-    }
-    if (debug_on && slot_idx == 0u && tid == 0u) {
+
+        // Each token workgroup writes its own h* to H_next (parallel: no "last token only").
+        var local_max_h = 0.0;
+        for (var d = tid; d < d_model; d = d + WG_SIZE) {
+            let h_val = H_curr[h_base + slot_offset + d];
+            H_next[h_base_t + slot_offset + d] = h_val;
+            local_max_h = max(local_max_h, abs(h_val));
+        }
+        shared_vals[tid] = local_max_h;
+        workgroupBarrier();
+        for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
+            if (tid < stride) {
+                shared_vals[tid] = max(shared_vals[tid], shared_vals[tid + stride]);
+            }
+            workgroupBarrier();
+        }
+
+    }  // end parallel token block
+
+    if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
         DebugLog[8] = 201.0;
     }
-    if (tid == 0u) {
-        max_h_seen = 0.0;
-    }
-    workgroupBarrier();
 
-    var local_max_h = 0.0;
-    let final_t = shape.token_start + shape.token_count - 1u;
-    let final_h_base_t = (batch_idx * shape.seq_len + final_t) * total_elements;
-    for (var d = tid; d < d_model; d = d + WG_SIZE) {
-        let h_val = H_curr[h_base + slot_offset + d];
-        H_next[final_h_base_t + slot_offset + d] = h_val;
-        local_max_h = max(local_max_h, abs(h_val));
-    }
-    shared_vals[tid] = local_max_h;
-    workgroupBarrier();
-    for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-        if (tid < stride) {
-            shared_vals[tid] = max(shared_vals[tid], shared_vals[tid + stride]);
-        }
-        workgroupBarrier();
-    }
-    if (tid == 0u) {
+    // Debug writes guarded to token_idx==0 to avoid races from parallel token workgroups.
+    if (tid == 0u && token_idx == 0u) {
         max_h_seen = max(max_h_seen, shared_vals[0]);
         let slot_base = 32u + slot_idx * 5u;
         DebugLog[slot_base + 0u] = max_delta_seen;
         DebugLog[slot_base + 1u] = f32(failed_hits_seen);
-        DebugLog[slot_base + 2u] = f32(total_iters_seen) / max(1.0, f32(shape.token_count));
+        DebugLog[slot_base + 2u] = f32(total_iters_seen);  // per-token: denominator=1
         DebugLog[slot_base + 3u] = max_contractivity;
         DebugLog[slot_base + 4u] = max_h_seen;
         DebugLog[256u + slot_idx * 2u] = max_delta_seen;
         DebugLog[256u + slot_idx * 2u + 1u] = max_m_delta_seen;
         let slot_obs_base = 320u + slot_idx * 3u;
-        let token_den = max(1.0, f32(shape.token_count));
-        DebugLog[slot_obs_base + 0u] = sum_self_assign_seen / token_den;
-        DebugLog[slot_obs_base + 1u] = sum_assign_entropy_seen / token_den;
-        DebugLog[slot_obs_base + 2u] = sum_slot_move_seen / token_den;
+        DebugLog[slot_obs_base + 0u] = sum_self_assign_seen;
+        DebugLog[slot_obs_base + 1u] = sum_assign_entropy_seen;
+        DebugLog[slot_obs_base + 2u] = sum_slot_move_seen;
         DebugLog[384u + slot_idx] = max_a_delta_seen;
         let slot_diag_base = 400u + slot_idx * 12u;
         DebugLog[slot_diag_base + 0u] = max_err_h_seen;
@@ -1654,13 +1659,12 @@ fn deq_slot_coord_unified_main(
         DebugLog[slot_diag_base + 7u] = write_saturation_seen;
         let exit_err_h_den = max(1.0, exit_err_h_valid_sum);
         DebugLog[slot_diag_base + 8u] = exit_err_h_sum / exit_err_h_den;
-        DebugLog[slot_diag_base + 9u] = exit_iter_sum / token_den;
+        DebugLog[slot_diag_base + 9u] = exit_iter_sum;
         DebugLog[slot_diag_base + 10u] = rescue_entered_sum;
         DebugLog[slot_diag_base + 11u] = pre_rescue_converged_sum;
         let slot_read_base = 520u + slot_idx * 14u;
         DebugLog[slot_read_base + 0u] = max_memctx_rms_seen;
         DebugLog[slot_read_base + 1u] = max_memctx_to_signal_seen;
-        DebugLog[slot_read_base + 3u] = DebugLog[slot_read_base + 3u] / token_den;
         if (debug_on && slot_idx == 0u) {
             DebugLog[8] = 901.0;
             DebugLog[9] = shape.epsilon;
@@ -1688,4 +1692,38 @@ fn deq_slot_coord_unified_main(
             DebugLog[31] = token_of_max_attn_ratio_seen;
         }
     }
+}
+
+// Reduce HistCtx M snapshots into MState by averaging over the chunk tokens.
+// Runs once after the parallel forward dispatch (replaces copy_buffer_to_buffer).
+// Dispatch: (batch_size, h_slots, 1) — one workgroup per (batch, slot).
+// Each thread handles 2 dimensions (tid and tid+WG_SIZE) since d_model = 2*WG_SIZE.
+@compute @workgroup_size(256, 1, 1)
+fn fpm_m_reduce_main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>
+) {
+    let tid = lid.x;
+    let batch_idx = wid.x;
+    let slot_idx = wid.y;
+    if (batch_idx >= shape.batch_size || slot_idx >= shape.h_slots) { return; }
+    if (shape.d_model != WG_SIZE * 2u) { return; }
+
+    let d_model = shape.d_model;
+    let total_elements = shape.h_slots * d_model;
+    let slot_offset = slot_idx * d_model;
+    let mstate_base = batch_idx * total_elements;
+    let n_tokens = max(1u, shape.token_count);
+
+    var sum0 = 0.0;
+    var sum1 = 0.0;
+    for (var t = 0u; t < shape.token_count; t = t + 1u) {
+        let gt = shape.token_start + t;
+        let hctx_base = (batch_idx * shape.seq_len + gt) * total_elements + slot_offset;
+        sum0 = sum0 + HistCtx[hctx_base + tid];
+        sum1 = sum1 + HistCtx[hctx_base + tid + WG_SIZE];
+    }
+
+    MState[mstate_base + slot_offset + tid]           = sum0 / f32(n_tokens);
+    MState[mstate_base + slot_offset + tid + WG_SIZE] = sum1 / f32(n_tokens);
 }

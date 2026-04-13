@@ -2943,6 +2943,21 @@ impl Trainer {
                 }
                 interval_tokens += batch_ctx.len();
                 total_tokens += batch_ctx.len();
+
+                // Spectral norm snapshot after the first chunk — gives the "before training" baseline.
+                #[cfg(feature = "wgpu")]
+                if num_chunks == 1 {
+                    if let Some(gpu) = self.gpu_deq.as_ref() {
+                        gpu.device.poll(wgpu::Maintain::Wait);
+                        let sigma_wq = gpu.read_wq_spectral_norm();
+                        let sigma_wk = gpu.read_wk_spectral_norm();
+                        println!(
+                            "  \x1b[33m[wq-sigma] chunk=1 (init)   σ(Wq)={:.6e}  σ(Wk)={:.6e}\x1b[0m",
+                            sigma_wq, sigma_wk
+                        );
+                    }
+                }
+
                 #[cfg(feature = "wgpu")]
                 if self.cfg_tps_sync_every != 0 && num_chunks % self.cfg_tps_sync_every == 0 {
                     if let Some(gpu) = self.gpu_deq.as_ref() {
@@ -3005,6 +3020,18 @@ impl Trainer {
                     interval_tokens = 0;
                     last_progress_chunk_logged = num_chunks;
                 }
+            }
+
+            // Spectral norm snapshot at end of epoch — compare with chunk=1 to confirm learning.
+            #[cfg(feature = "wgpu")]
+            if let Some(gpu) = self.gpu_deq.as_ref() {
+                gpu.device.poll(wgpu::Maintain::Wait);
+                let sigma_wq = gpu.read_wq_spectral_norm();
+                let sigma_wk = gpu.read_wk_spectral_norm();
+                println!(
+                    "  \x1b[33m[wq-sigma] chunk={} (final)  σ(Wq)={:.6e}  σ(Wk)={:.6e}\x1b[0m",
+                    num_chunks, sigma_wq, sigma_wk
+                );
             }
 
             let total_loss = if num_chunks > 0 {
@@ -3614,6 +3641,7 @@ impl Trainer {
             let mut interval_start = std::time::Instant::now();
             let mut interval_tokens = 0usize;
             let mut last_progress_chunk_logged = 0usize;
+            let mut sigma_init_logged = false;
             // Buffer de tokens no consumidos del chunk anterior (para ventana solapada).
             let mut carry: Vec<u32> = Vec::with_capacity(stride);
             // Pre-allocate token window to avoid per-chunk heap allocations.
@@ -3700,6 +3728,16 @@ impl Trainer {
                                         train_chunks += 1;
                                     }
                                     num_chunks += 1;
+                                    #[cfg(feature = "wgpu")]
+                                    if num_chunks == 1 && !sigma_init_logged {
+                                        sigma_init_logged = true;
+                                        if let Some(gpu) = self.gpu_deq.as_ref() {
+                                            gpu.device.poll(wgpu::Maintain::Wait);
+                                            let sigma_wq = gpu.read_wq_spectral_norm();
+                                            let sigma_wk = gpu.read_wk_spectral_norm();
+                                            println!("  \x1b[33m[wq-sigma] chunk=1 (init)   σ(Wq)={:.6e}  σ(Wk)={:.6e}\x1b[0m", sigma_wq, sigma_wk);
+                                        }
+                                    }
                                     total_tokens += batch_train_buf.len();
                                     interval_tokens += batch_train_buf.len();
                                     batch_train_buf.clear();
@@ -3750,6 +3788,16 @@ impl Trainer {
                                     train_chunks += 1;
                                 }
                                 num_chunks += 1;
+                                #[cfg(feature = "wgpu")]
+                                if num_chunks == 1 && !sigma_init_logged {
+                                    sigma_init_logged = true;
+                                    if let Some(gpu) = self.gpu_deq.as_ref() {
+                                        gpu.device.poll(wgpu::Maintain::Wait);
+                                        let sigma_wq = gpu.read_wq_spectral_norm();
+                                        let sigma_wk = gpu.read_wk_spectral_norm();
+                                        println!("  \x1b[33m[wq-sigma] chunk=1 (init)   σ(Wq)={:.6e}  σ(Wk)={:.6e}\x1b[0m", sigma_wq, sigma_wk);
+                                    }
+                                }
                                 total_tokens += batch_train_buf.len();
                                 interval_tokens += batch_train_buf.len();
                                 batch_train_buf.clear();
@@ -3795,6 +3843,16 @@ impl Trainer {
                             train_chunks += 1;
                         }
                         num_chunks += 1;
+                        #[cfg(feature = "wgpu")]
+                        if num_chunks == 1 && !sigma_init_logged {
+                            sigma_init_logged = true;
+                            if let Some(gpu) = self.gpu_deq.as_ref() {
+                                gpu.device.poll(wgpu::Maintain::Wait);
+                                let sigma_wq = gpu.read_wq_spectral_norm();
+                                let sigma_wk = gpu.read_wk_spectral_norm();
+                                println!("  \x1b[33m[wq-sigma] chunk=1 (init)   σ(Wq)={:.6e}  σ(Wk)={:.6e}\x1b[0m", sigma_wq, sigma_wk);
+                            }
+                        }
                         total_tokens += batch_train_buf.len();
                         batch_train_buf.clear();
                         batch_tgt_buf.clear();
@@ -3906,6 +3964,18 @@ impl Trainer {
             } else {
                 0.0
             };
+            // Spectral norm snapshot at end of epoch — compare with chunk=1 to confirm learning.
+            #[cfg(feature = "wgpu")]
+            if let Some(gpu) = self.gpu_deq.as_ref() {
+                gpu.device.poll(wgpu::Maintain::Wait);
+                let sigma_wq = gpu.read_wq_spectral_norm();
+                let sigma_wk = gpu.read_wk_spectral_norm();
+                println!(
+                    "  \x1b[33m[wq-sigma] chunk={} (final)  σ(Wq)={:.6e}  σ(Wk)={:.6e}\x1b[0m",
+                    num_chunks, sigma_wq, sigma_wk
+                );
+            }
+
             let epoch_loss_avg = if train_chunks > 0 {
                 Some(epoch_loss / train_chunks as f32)
             } else {

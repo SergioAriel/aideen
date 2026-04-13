@@ -3729,6 +3729,10 @@ impl GpuDeqBackend {
         // hist_gated is the default mode. Disable explicitly with AIDEEN_DEQ_HIST_GATED=0.
         let runtime_cfg = DeqRuntimeConfig::from_env();
         let deq_only = runtime_cfg.is_deq_only();
+        // slot_attn_enabled mirrors the forward shader condition: residual_alpha > -1.5.
+        // When false (e.g. AIDEEN_NO_SLOT_ATTN=1), skip all stage4 attention weight backward
+        // kernels — they compute zero gradients for structurally-dead Wq/Wk/Wv/Wo/Win weights.
+        let slot_attn_enabled = runtime_cfg.residual_alpha_uniform > -1.5;
         let hist_gated = self.cfg_hist_gated
             && !deq_only
             && !self.bridge.fpm_enabled;
@@ -3886,41 +3890,43 @@ impl GpuDeqBackend {
                     d.div_ceil(16),
                     n.div_ceil(16)
                 );
-                add_pass_3d!(
-                    stage4_wo_win_pipeline,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs
-                );
-                add_pass_3d!(
-                    &self.fused_update_stage4_wq_pipeline,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs
-                );
-                add_pass!(
-                    &self.fused_update_stage4_prep_wk_pipeline,
-                    d.div_ceil(16),
-                    (batch_size * seq_len * hs).div_ceil(16)
-                );
-                add_pass!(
-                    &self.fused_update_stage4_prep_wv_pipeline,
-                    d.div_ceil(16),
-                    (batch_size * seq_len * hs).div_ceil(16)
-                );
-                add_pass_3d!(
-                    &self.fused_update_stage4_wk_pipeline,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs
-                );
-                add_pass_3d!(
-                    &self.fused_update_stage4_wv_pipeline,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs
-                );
-                add_pass!(&self.fused_update_stage4_bias_pipeline, d.div_ceil(64), 1);
+                if slot_attn_enabled {
+                    add_pass_3d!(
+                        stage4_wo_win_pipeline,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs
+                    );
+                    add_pass_3d!(
+                        &self.fused_update_stage4_wq_pipeline,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs
+                    );
+                    add_pass!(
+                        &self.fused_update_stage4_prep_wk_pipeline,
+                        d.div_ceil(16),
+                        (batch_size * seq_len * hs).div_ceil(16)
+                    );
+                    add_pass!(
+                        &self.fused_update_stage4_prep_wv_pipeline,
+                        d.div_ceil(16),
+                        (batch_size * seq_len * hs).div_ceil(16)
+                    );
+                    add_pass_3d!(
+                        &self.fused_update_stage4_wk_pipeline,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs
+                    );
+                    add_pass_3d!(
+                        &self.fused_update_stage4_wv_pipeline,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs
+                    );
+                    add_pass!(&self.fused_update_stage4_bias_pipeline, d.div_ceil(64), 1);
+                }
             }
             // FPM memory backward: dispatch after all other update stages and before any
             // apply_grad pass so shared-parameter gradients participate in the same update.
@@ -4261,87 +4267,89 @@ impl GpuDeqBackend {
                     n.div_ceil(16),
                     profile_fused,
                 );
-                run_stage_3d(
-                    &self.device,
-                    &self.queue,
-                    "stage4_wo_win",
-                    stage4_wo_win_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs,
-                    profile_fused,
-                );
-                run_stage_3d(
-                    &self.device,
-                    &self.queue,
-                    "stage4_wq",
-                    &self.fused_update_stage4_wq_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs,
-                    profile_fused,
-                );
-                run_stage(
-                    &self.device,
-                    &self.queue,
-                    "stage4_prep_wk",
-                    &self.fused_update_stage4_prep_wk_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    (batch_size * seq_len * hs).div_ceil(16),
-                    profile_fused,
-                );
-                run_stage(
-                    &self.device,
-                    &self.queue,
-                    "stage4_prep_wv",
-                    &self.fused_update_stage4_prep_wv_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    (batch_size * seq_len * hs).div_ceil(16),
-                    profile_fused,
-                );
-                run_stage_3d(
-                    &self.device,
-                    &self.queue,
-                    "stage4_wk",
-                    &self.fused_update_stage4_wk_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs,
-                    profile_fused,
-                );
-                run_stage_3d(
-                    &self.device,
-                    &self.queue,
-                    "stage4_wv",
-                    &self.fused_update_stage4_wv_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    hs,
-                    profile_fused,
-                );
-                run_stage(
-                    &self.device,
-                    &self.queue,
-                    "stage4_bias",
-                    &self.fused_update_stage4_bias_pipeline,
-                    &self.fused_update_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(64),
-                    1,
-                    profile_fused,
-                );
+                if slot_attn_enabled {
+                    run_stage_3d(
+                        &self.device,
+                        &self.queue,
+                        "stage4_wo_win",
+                        stage4_wo_win_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs,
+                        profile_fused,
+                    );
+                    run_stage_3d(
+                        &self.device,
+                        &self.queue,
+                        "stage4_wq",
+                        &self.fused_update_stage4_wq_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs,
+                        profile_fused,
+                    );
+                    run_stage(
+                        &self.device,
+                        &self.queue,
+                        "stage4_prep_wk",
+                        &self.fused_update_stage4_prep_wk_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(16),
+                        (batch_size * seq_len * hs).div_ceil(16),
+                        profile_fused,
+                    );
+                    run_stage(
+                        &self.device,
+                        &self.queue,
+                        "stage4_prep_wv",
+                        &self.fused_update_stage4_prep_wv_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(16),
+                        (batch_size * seq_len * hs).div_ceil(16),
+                        profile_fused,
+                    );
+                    run_stage_3d(
+                        &self.device,
+                        &self.queue,
+                        "stage4_wk",
+                        &self.fused_update_stage4_wk_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs,
+                        profile_fused,
+                    );
+                    run_stage_3d(
+                        &self.device,
+                        &self.queue,
+                        "stage4_wv",
+                        &self.fused_update_stage4_wv_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(16),
+                        d.div_ceil(16),
+                        hs,
+                        profile_fused,
+                    );
+                    run_stage(
+                        &self.device,
+                        &self.queue,
+                        "stage4_bias",
+                        &self.fused_update_stage4_bias_pipeline,
+                        &self.fused_update_bg0,
+                        &self.fused_update_bg1,
+                        d.div_ceil(64),
+                        1,
+                        profile_fused,
+                    );
+                }
             }
             if self.bridge.fpm_enabled {
                 let n_entries = batch_size * seq_len * hs;
