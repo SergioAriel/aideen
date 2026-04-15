@@ -377,13 +377,10 @@ fn deq_slot_coord_unified_main(
     let tid = lid.x;
     let batch_idx = wid.x;
     let slot_idx = wid.y;
-    // wid.z = token index within the chunk (parallel token dispatch)
-    let token_idx = wid.z;
-    let global_t = shape.token_start + token_idx;
-    if (batch_idx >= shape.batch_size || slot_idx >= shape.h_slots || token_idx >= shape.token_count) { return; }
+    // Sequential token processing: wid.z is always 0. Tokens are processed inside the loop below.
+    if (batch_idx >= shape.batch_size || slot_idx >= shape.h_slots) { return; }
     let debug_on = shape.debug_enable != 0u;
-    // Guard debug writes to token_idx==0 to avoid races across parallel token workgroups
-    if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+    if (debug_on && slot_idx == 0u && tid == 0u) {
         // Forward debug progress markers:
         // 101 = entered kernel, 201 = finished token loop, 901 = finalized snapshot.
         DebugLog[8] = 101.0;
@@ -397,11 +394,9 @@ fn deq_slot_coord_unified_main(
     let head_dim = min(d_model, SLOT_ATTN_HEAD_DIM);
     let total_elements = h_slots * d_model;
     let slot_offset = slot_idx * d_model;
-    // H_curr is now indexed with a token dimension: [batch, seq_t, h_slots, d_model]
-    let h_base = (batch_idx * shape.seq_len + global_t) * total_elements;
-    // MState has shape [batch, h_slots, d_model] — NO token dimension.
-    // All tokens in a chunk share the same MState (M frozen during the chunk).
-    let mstate_base = batch_idx * total_elements;
+    // MState layout: [batch, h_slots, d_model, d_model] — d×d outer-product matrix per slot.
+    // Sequential token loop updates MState in-place; each token sees the updated M from previous token.
+    let mstate_slot_base = (batch_idx * h_slots + slot_idx) * d_model * d_model;
     let signal_span = d_model * h_slots;
     let scratch_stride = signal_span * 3u + h_slots * h_slots;
     let wq_mat_base = aw_wq_base(d_model, h_slots) + slot_idx * d_model * d_model;
@@ -499,13 +494,9 @@ fn deq_slot_coord_unified_main(
     var token_of_max_err_h_seen = 0.0;
     var token_of_max_attn_ratio_seen = 0.0;
 
-    // FPM intra-slot m carry: load once before the token loop.
-    // fpm_m_cache evolves token-to-token within the chunk via plastic write.
-    // Cross-slot memory read uses HistCtx[t-1] within the chunk and MState only
-    // as first-token fallback / inter-chunk persistence.
-    if (fpm_read_enabled && d_model == WG_SIZE * 2u) {
-        fpm_m_cache[tid]          = MState[mstate_base + slot_offset + tid];
-        fpm_m_cache[tid + WG_SIZE] = MState[mstate_base + slot_offset + tid + WG_SIZE];
+    // MState is a d×d matrix read/written directly in the sequential token loop below.
+    // fpm_m_cache is used as scratch space for q and v vectors during M read/write.
+    if (fpm_inject_enabled && d_model == WG_SIZE * 2u) {
         if (tid < h_slots) {
             slot_coord_weights[tid] = 1.0 / max(1.0, f32(h_slots));
             slot_coord_prev[tid]    = slot_coord_weights[tid];
@@ -513,24 +504,20 @@ fn deq_slot_coord_unified_main(
         workgroupBarrier();
     }
 
-    // Parallel token dispatch: global_t and token_idx come from workgroup_id.z (set at entry).
-    // Each workgroup handles exactly one token; no sequential loop over tokens.
-    {
-        let t = token_idx;  // local alias for code below that used loop variable t
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+    // Sequential token loop: tokens are processed one at a time.
+    // MState is updated after each token; the next token sees the updated M.
+    for (var t = 0u; t < shape.token_count; t += 1u) {
+        let global_t = shape.token_start + t;
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 186.0;
         }
-        // global_t already computed at entry from workgroup_id.z
         let batch_scratch_t = (batch_idx * shape.seq_len + global_t) * scratch_stride;
         let h_base_t = (batch_idx * shape.seq_len + global_t) * total_elements;
+        let h_base = h_base_t;  // h_base aliases h_base_t within the token body
         let signal_base = batch_scratch_t + slot_offset;
         let attn_base = batch_scratch_t + signal_span + slot_offset;
         let alpha_base = batch_scratch_t + signal_span * 2u;
         let s_in_base = (batch_idx * shape.seq_len + global_t) * d_model;
-        // M is frozen for all tokens in the chunk: all read from MState (previous chunk's M).
-        // No intra-chunk M carry — tokens are independent within the chunk.
-        let use_prev_token_mem = false;
-        let prev_hist_base_t = 0u;  // unused when use_prev_token_mem = false
 
         if (d_model == WG_SIZE * 2u) {
             let d0 = tid;
@@ -576,7 +563,7 @@ fn deq_slot_coord_unified_main(
             }
         }
         workgroupBarrier();
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 121.0;
         }
 
@@ -605,37 +592,7 @@ fn deq_slot_coord_unified_main(
         }
         workgroupBarrier();
 
-        if (fpm_inject_enabled && d_model == WG_SIZE * 2u) {
-            // fpm_m_cache already carries from previous token — no reinit here.
-            if (tid < h_slots) {
-                slot_coord_weights[tid] = 1.0 / max(1.0, f32(h_slots));
-                slot_coord_prev[tid] = slot_coord_weights[tid];
-            }
-            let hist_base = aw_hist_base(d_model, h_slots);
-                if (tid < h_slots * RETAIN_RANK) {
-                    let ms = tid / RETAIN_RANK;
-                    let r = tid % RETAIN_RANK;
-                    let mem_off = mstate_base + ms * d_model;
-                    let kmem_base = hist_base + w_k_mem_base(d_model, h_slots) + ms * d_model * RETAIN_RANK;
-                    let scale_base = hist_base + hist_scale_base(d_model, h_slots) + ms * d_model;
-                let bias_base = hist_base + hist_bias_base(d_model, h_slots) + ms * d_model;
-                var key_acc = 0.0;
-                for (var j = 0u; j < d_model; j = j + 1u) {
-                    let m_j = select(
-                        MState[mem_off + j],
-                        HistCtx[prev_hist_base_t + ms * d_model + j],
-                        use_prev_token_mem,
-                    );
-                        let keyed_m_j =
-                            m_j
-                            + AllWeights[scale_base + j] * tanh(m_j)
-                            + AllWeights[bias_base + j];
-                        key_acc = key_acc + AllWeights[kmem_base + j * RETAIN_RANK + r] * keyed_m_j;
-                    }
-                k_cache[tid] = key_acc;
-            }
-            workgroupBarrier();
-        } else if (ENABLE_HIST_CTX && d_model == WG_SIZE * 2u) {
+        if (ENABLE_HIST_CTX && d_model == WG_SIZE * 2u) {
             let hist_sq = hist_ctx0 * hist_ctx0 + hist_ctx1 * hist_ctx1;
             shared_vals[tid] = hist_sq;
             workgroupBarrier();
@@ -649,6 +606,15 @@ fn deq_slot_coord_unified_main(
             hist_mem0 = tanh(hist_ctx0) * (HIST_CTX_SCALE / max(hist_rms, 1e-6));
             hist_mem1 = tanh(hist_ctx1) * (HIST_CTX_SCALE / max(hist_rms, 1e-6));
             workgroupBarrier();
+        }
+
+        // ── FPM ctx read (from causal-attention prepass) ──────────────────────────
+        // fpm_causal_attn_fwd wrote fpm_ctx to HistCtx before this forward pass.
+        // Layout matches h* storage: HistCtx[h_base_t + slot_offset + tid].
+        // HistCtx is NOT overwritten with c after Picard; the backward reads it here.
+        if (fpm_inject_enabled && d_model == WG_SIZE * 2u) {
+            fpm_ctx0 = HistCtx[h_base_t + slot_offset + tid];
+            fpm_ctx1 = HistCtx[h_base_t + slot_offset + tid + WG_SIZE];
         }
 
         let should_init_h = global_t == 0u || !ENABLE_TOKEN_CARRY;
@@ -695,7 +661,7 @@ fn deq_slot_coord_unified_main(
             }
             workgroupBarrier();
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 151.0;
         }
 
@@ -752,220 +718,8 @@ fn deq_slot_coord_unified_main(
             }
             workgroupBarrier();
             let slot_attn_scale = select(1.0, max_h_seen, enable_slot_coord);
-            // compute_slot_coord(iter=0) overwrites k_cache with signal-K values.
-            // Model A freezes the memory read after the token has gone through one H-step,
-            // so the read is built at iter==1 from the first structured token state.
-            if (fpm_inject_enabled && d_model == WG_SIZE * 2u && refresh_slot_coord) {
-                let hist_base_kfix = aw_hist_base(d_model, h_slots);
-                if (tid < h_slots * RETAIN_RANK) {
-                    let ms = tid / RETAIN_RANK;
-                    let r  = tid % RETAIN_RANK;
-                    let mem_off   = h_base + ms * d_model;
-                    let kmem_base = hist_base_kfix + w_k_mem_base(d_model, h_slots) + ms * d_model * RETAIN_RANK;
-                    let scale_base_kfix = hist_base_kfix + hist_scale_base(d_model, h_slots) + ms * d_model;
-                    let bias_base_kfix  = hist_base_kfix + hist_bias_base(d_model, h_slots)  + ms * d_model;
-                    var key_acc = 0.0;
-                    for (var j = 0u; j < d_model; j = j + 1u) {
-                        let m_j = select(
-                            MState[mem_off + j],
-                            HistCtx[prev_hist_base_t + ms * d_model + j],
-                            use_prev_token_mem,
-                        );
-                        let keyed_m_j = m_j
-                            + AllWeights[scale_base_kfix + j] * tanh(m_j)
-                            + AllWeights[bias_base_kfix  + j];
-                        key_acc = key_acc + AllWeights[kmem_base + j * RETAIN_RANK + r] * keyed_m_j;
-                    }
-                    k_cache[tid] = key_acc;
-                }
-                workgroupBarrier();
-            }
-
-            if (fpm_inject_enabled && d_model == WG_SIZE * 2u && iter == 1u) {
-                let hist_base = aw_hist_base(d_model, h_slots);
-                let hq0 = H_curr[h_base + slot_offset + tid];
-                let hq1 = H_curr[h_base + slot_offset + tid + WG_SIZE];
-                shared_vals[tid] = hq0 * hq0 + hq1 * hq1;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let h_query_rms = sqrt(max(shared_vals[0], 1e-6));
-                if (tid < RETAIN_RANK) {
-                    let qmem_base = hist_base + w_q_mem_base(d_model, h_slots) + slot_idx * d_model * RETAIN_RANK;
-                    var q_acc = 0.0;
-                    for (var j = 0u; j < d_model; j = j + 1u) {
-                        q_acc = q_acc + AllWeights[qmem_base + j * RETAIN_RANK + tid]
-                            * (H_curr[h_base + slot_offset + j] / h_query_rms);
-                    }
-                    shared_vals[tid] = q_acc;
-                }
-                workgroupBarrier();
-                if (tid == 0u) {
-                    var q_sq = 0.0;
-                    for (var r = 0u; r < RETAIN_RANK; r = r + 1u) {
-                        q_sq = q_sq + shared_vals[r] * shared_vals[r];
-                    }
-                    let slot_probe_base = 520u + slot_idx * 14u;
-                    DebugLog[slot_probe_base + 6u] = sqrt(q_sq / max(1.0, f32(RETAIN_RANK)));
-                    var k_rms_avg = 0.0;
-                    var src_m_rms_avg = 0.0;
-                    var keyed_m_rms_avg = 0.0;
-                    for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                        var k_sq = 0.0;
-                        var m_sq = 0.0;
-                        var keyed_m_sq = 0.0;
-                        let mem_off = mstate_base + ms * d_model;
-                        let scale_base = hist_base + hist_scale_base(d_model, h_slots) + ms * d_model;
-                        let bias_base = hist_base + hist_bias_base(d_model, h_slots) + ms * d_model;
-                        for (var r = 0u; r < RETAIN_RANK; r = r + 1u) {
-                            let kval = k_cache[ms * RETAIN_RANK + r];
-                            k_sq = k_sq + kval * kval;
-                        }
-                        for (var j = 0u; j < d_model; j = j + 1u) {
-                            let m_j = select(
-                                MState[mem_off + j],
-                                HistCtx[prev_hist_base_t + ms * d_model + j],
-                                use_prev_token_mem,
-                            );
-                            let keyed_m_j =
-                                m_j
-                                + AllWeights[scale_base + j] * tanh(m_j)
-                                + AllWeights[bias_base + j];
-                            m_sq = m_sq + m_j * m_j;
-                            keyed_m_sq = keyed_m_sq + keyed_m_j * keyed_m_j;
-                        }
-                        k_rms_avg = k_rms_avg + sqrt(k_sq / max(1.0, f32(RETAIN_RANK)));
-                        src_m_rms_avg = src_m_rms_avg + sqrt(m_sq / max(1.0, f32(d_model)));
-                        keyed_m_rms_avg = keyed_m_rms_avg + sqrt(keyed_m_sq / max(1.0, f32(d_model)));
-                    }
-                    DebugLog[slot_probe_base + 7u] = k_rms_avg / max(1.0, f32(h_slots));
-                    DebugLog[slot_probe_base + 10u] = src_m_rms_avg / max(1.0, f32(h_slots));
-                    DebugLog[slot_probe_base + 11u] = keyed_m_rms_avg / max(1.0, f32(h_slots));
-                }
-                if (tid < h_slots) {
-                    let ms = tid;
-                    var score = 0.0;
-                    for (var r = 0u; r < RETAIN_RANK; r = r + 1u) {
-                        score = score + shared_vals[r] * k_cache[ms * RETAIN_RANK + r];
-                    }
-                    score = score + AllWeights[hist_base + b_read_mem_base(d_model, h_slots) + ms];
-                    slot_coord_prev[ms] =
-                        score * inverseSqrt(max(1.0, f32(RETAIN_RANK))) / max(shape.fpm_tau, 1e-3);
-                }
-                workgroupBarrier();
-                if (tid == 0u) {
-                    var max_s = -1e30;
-                    var second_s = -1e30;
-                    for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                        let s = slot_coord_prev[ms];
-                        if (s >= max_s) {
-                            second_s = max_s;
-                            max_s = s;
-                        } else if (s > second_s) {
-                            second_s = s;
-                        }
-                    }
-                    var sum_exp = 0.0;
-                    for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                        let w = exp(slot_coord_prev[ms] - max_s);
-                        slot_coord_prev[ms] = w;
-                        sum_exp = sum_exp + w;
-                    }
-                    sum_exp = max(sum_exp, 1e-12);
-                    for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                        slot_coord_prev[ms] = slot_coord_prev[ms] / sum_exp;
-                    }
-                    var peak_w = 0.0;
-                    for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                        peak_w = max(peak_w, slot_coord_prev[ms]);
-                    }
-                    let uniform_w = 1.0 / max(1.0, f32(h_slots));
-                    let confidence = clamp(
-                        (peak_w - uniform_w) / max(1e-6, 1.0 - uniform_w),
-                        0.0,
-                        1.0,
-                    );
-                    let slot_probe_base = 520u + slot_idx * 14u;
-                    DebugLog[slot_probe_base + 8u] = max_s - second_s;
-                    DebugLog[slot_probe_base + 9u] = confidence;
-                    DebugLog[slot_probe_base + 12u] = peak_w;
-                    DebugLog[slot_probe_base + 13u] = (max_s - second_s) * max(shape.fpm_tau, 1e-3);
-                    // Model A should read more strongly when the content lookup is selective.
-                    // Uniform reads are low-confidence and should not inject a full residual
-                    // branch into the solve.
-                    shared_vals[0] = sqrt(confidence);
-                }
-                workgroupBarrier();
-                var mem_raw0 = 0.0;
-                var mem_raw1 = 0.0;
-                for (var ms = 0u; ms < h_slots; ms = ms + 1u) {
-                    let mem_off = mstate_base + ms * d_model;
-                    let hist_slot_off = prev_hist_base_t + ms * d_model;
-                    let m0 = select(
-                        MState[mem_off + tid],
-                        HistCtx[hist_slot_off + tid],
-                        use_prev_token_mem,
-                    );
-                    let m1 = select(
-                        MState[mem_off + tid + WG_SIZE],
-                        HistCtx[hist_slot_off + tid + WG_SIZE],
-                        use_prev_token_mem,
-                    );
-                    let w = slot_coord_prev[ms];
-                    mem_raw0 = mem_raw0 + w * m0;
-                    mem_raw1 = mem_raw1 + w * m1;
-                }
-                // Model A: memory is a token-fixed context. Its strength should depend on
-                // how selective the token's content lookup is, not on the current Picard
-                // error of H. The gate is frozen from the first read of the token.
-                let read_gate = shared_vals[0];
-                let mem_unit0 = tanh(mem_raw0);
-                let mem_unit1 = tanh(mem_raw1);
-                let mem_unit_sq = mem_unit0 * mem_unit0 + mem_unit1 * mem_unit1;
-                shared_vals[tid] = mem_unit_sq;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let mem_unit_norm = sqrt(max(shared_vals[0], 1e-6));
-                let signal_sq = Scratch[signal_base + tid] * Scratch[signal_base + tid]
-                    + Scratch[signal_base + tid + WG_SIZE] * Scratch[signal_base + tid + WG_SIZE];
-                shared_vals[tid] = signal_sq;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let signal_norm = sqrt(max(shared_vals[0], 1e-6));
-                // Memory read is a residual branch into the solve. Model A expects this
-                // coupling to start small and become useful through learned content and
-                // training, not through a hidden fixed residual scale that bypasses alpha_m.
-                let alpha_m = clamp(shape.fpm_alpha_m, 0.01, 0.1);
-                let read_residual_scale = select(alpha_m, min(alpha_m, FPM_RESCUE_RESIDUAL_SCALE), rescue_active);
-                let mem_to_signal = signal_norm * read_residual_scale / max(mem_unit_norm, 1e-6);
-                fpm_ctx0 = mem_unit0 * mem_to_signal * read_gate;
-                fpm_ctx1 = mem_unit1 * mem_to_signal * read_gate;
-                let fpm_ctx_norm = signal_norm * read_residual_scale * read_gate;
-                if (tid == 0u) {
-                    let memctx_rms = fpm_ctx_norm / sqrt(max(1.0, f32(d_model)));
-                    let signal_rms = signal_norm / sqrt(max(1.0, f32(d_model)));
-                    max_memctx_rms_seen = max(max_memctx_rms_seen, memctx_rms);
-                    max_memctx_to_signal_seen = max(
-                        max_memctx_to_signal_seen,
-                        memctx_rms / max(signal_rms, 1e-6),
-                    );
-                }
-                workgroupBarrier();
-            }
+            // Old k_cache refresh and iter==1 M read removed.
+            // fpm_ctx is computed once per token before Picard (see M read block above).
 
             var local_sumsq = 0.0;
             if (ENABLE_H_HIST && d_model == WG_SIZE * 2u) {
@@ -1262,7 +1016,7 @@ fn deq_slot_coord_unified_main(
             iter = iter + 1u;
             workgroupBarrier();
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 181.0;
         }
         if (tid == 0u) {
@@ -1298,7 +1052,7 @@ fn deq_slot_coord_unified_main(
                 failed_hits_seen = failed_hits_seen + 1u;
             }
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 182.0;
         }
         workgroupBarrier();
@@ -1317,295 +1071,22 @@ fn deq_slot_coord_unified_main(
             H_hist[h_base + slot_offset + d0] = a0 * h_hist0 + (1.0 - a0) * h_star0;
             H_hist[h_base + slot_offset + d1] = a1 * h_hist1 + (1.0 - a1) * h_star1;
         }
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 183.0;
         }
         workgroupBarrier();
 
-        // FPM plastic write: once per token using h* (converged fixed point).
-        // Model A memory should be a temporal carrier, not just a gated proposal buffer.
-        // The base state therefore follows the same slot-wise temporal dynamics as the CPU
-        // reference path (a_log / w_x / w_out), while retain/z/proposal modulate the novelty
-        // injected into that carrier.
-        if (fpm_write_enabled && d_model == WG_SIZE * 2u) {
-            let d0 = tid;
-            let d1 = tid + WG_SIZE;
-            let h_val0 = H_curr[h_base + slot_offset + d0];
-            let h_val1 = H_curr[h_base + slot_offset + d1];
-            let c0 = 0.5 * (h_val0 + Scratch[signal_base + d0]);
-            let c1 = 0.5 * (h_val1 + Scratch[signal_base + d1]);
-            let m_prev0 = fpm_m_cache[d0];
-            let m_prev1 = fpm_m_cache[d1];
-            let alpha_m = clamp(shape.fpm_alpha_m, 0.01, 0.1);
-            let residual_scale = FPM_RESIDUAL_SCALE;
-            let hist_base = aw_hist_base(d_model, h_slots);
-            let wx_base = aw_wx_base(d_model, h_slots);
-            let wout_base = aw_wout_base(d_model, h_slots);
-            let alog_off = aw_alog_base(d_model, h_slots) + slot_offset;
-            let h_sq = h_val0 * h_val0 + h_val1 * h_val1;
-            shared_vals[tid] = h_sq;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let h_rms = sqrt(max(shared_vals[0] / max(1.0, f32(d_model)), 1e-6));
-            let h_unit0 = h_val0 / h_rms;
-            let h_unit1 = h_val1 / h_rms;
-            let wf_base = hist_base + w_write_gate_base(d_model, h_slots) + slot_idx * d_model;
-            var gate_partial = 0.0;
-            for (var j = tid; j < d_model; j = j + WG_SIZE) {
-                let c_j = 0.5 * (H_curr[h_base + slot_offset + j] + Scratch[signal_base + j]);
-                gate_partial = gate_partial + AllWeights[wf_base + j] * c_j;
-            }
-            shared_vals[tid] = gate_partial;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let gate_bias = AllWeights[hist_base + b_write_mem_base(d_model, h_slots) + slot_idx]
-                + FPM_GATE_BIAS;
-            let raw_z = 1.0 / (1.0 + exp(-(shared_vals[0] * inverseSqrt(max(1.0, f32(d_model))) + gate_bias)));
-            let wd_base = hist_base + hist_delta_base(d_model, h_slots) + slot_idx * d_model * d_model;
-            let bd_base = hist_base + hist_delta_bias_base(d_model, h_slots);
-            var delta_in0 = AllWeights[bd_base + d0];
-            var delta_in1 = AllWeights[bd_base + d1];
-            for (var j = 0u; j < d_model; j = j + 1u) {
-                let c_j = 0.5 * (H_curr[h_base + slot_offset + j] + Scratch[signal_base + j]);
-                delta_in0 = delta_in0 + AllWeights[wd_base + d0 * d_model + j] * c_j;
-                delta_in1 = delta_in1 + AllWeights[wd_base + d1 * d_model + j] * c_j;
-            }
-            let proposal0 = tanh(delta_in0);
-            let proposal1 = tanh(delta_in1);
-            let proposal_sq = proposal0 * proposal0 + proposal1 * proposal1;
-            shared_vals[tid] = proposal_sq;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let proposal_norm = sqrt(max(shared_vals[0], 1e-6));
-            let prev_sq = m_prev0 * m_prev0 + m_prev1 * m_prev1;
-            shared_vals[tid] = prev_sq;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let prev_norm = sqrt(max(shared_vals[0], 1e-6));
-            // Structural novelty gate: write strength scales with how much the proposal differs
-            // from the carried memory, rather than saturating at a fixed global clamp.
-            let novelty = proposal_norm / (proposal_norm + prev_norm + 1e-6);
-            let z = clamp(raw_z * novelty, 0.0, 1.0);
-            // Retain gate (low-rank r=32): retain = σ(W_down · (W_up · c) + b_retain)
-            // Replaces uniform fatigue decay with input-dependent selective forgetting.
-            let hist_base_r = aw_hist_base(d_model, h_slots);
-            let wup_base = hist_base_r + w_retain_up_base(d_model, h_slots) + slot_idx * d_model * RETAIN_RANK;
-            let wdown_base = hist_base_r + w_retain_down_base(d_model, h_slots) + slot_idx * RETAIN_RANK * d_model;
-            let bret_base = hist_base_r + b_retain_base(d_model, h_slots) + slot_idx * d_model;
-            // Step 1: up = W_up · c  (d_model → RETAIN_RANK)
-            // Threads tid < RETAIN_RANK each compute one element of up, store in shared_vals[0..32]
-            if (tid < RETAIN_RANK) {
-                var up_acc = 0.0;
-                for (var j = 0u; j < d_model; j = j + 1u) {
-                    let c_j = 0.5 * (H_curr[h_base + slot_offset + j] + Scratch[signal_base + j]);
-                    up_acc = up_acc + AllWeights[wup_base + j * RETAIN_RANK + tid] * c_j;
-                }
-                shared_vals[tid] = up_acc;
-            }
-            workgroupBarrier();
-            // Step 2: retain[d] = σ(W_down[d,:] · up + b_retain[d])
-            var down_acc0 = AllWeights[bret_base + d0];
-            var down_acc1 = AllWeights[bret_base + d1];
-            for (var r = 0u; r < RETAIN_RANK; r = r + 1u) {
-                down_acc0 = down_acc0 + AllWeights[wdown_base + r * d_model + d0] * shared_vals[r];
-                down_acc1 = down_acc1 + AllWeights[wdown_base + r * d_model + d1] * shared_vals[r];
-            }
-            let retain0 = 1.0 / (1.0 + exp(-down_acc0));
-            let retain1 = 1.0 / (1.0 + exp(-down_acc1));
-            // Structural update budget: write magnitude is coupled to the amount of forgetting.
-            // If retain≈1, the slot is choosing to preserve its memory and must not inject
-            // a full-strength write on top of that same retained state.
-            let write_budget0 = (1.0 - retain0) * z;
-            let write_budget1 = (1.0 - retain1) * z;
-            let write0 = write_budget0 * (residual_scale * proposal0);
-            let write1 = write_budget1 * (residual_scale * proposal1);
-            let wx0 = 0.5 * tanh(AllWeights[wx_base + d0 * d_model + d0]);
-            let wx1 = 0.5 * tanh(AllWeights[wx_base + d1 * d_model + d1]);
-            let wx_term0 = wx0 * h_unit0;
-            let wx_term1 = wx1 * h_unit1;
-            let h_write0 = sqrt(max(write_budget0, 1.0e-6)) * h_unit0;
-            let h_write1 = sqrt(max(write_budget1, 1.0e-6)) * h_unit1;
-            let x_proj0 = h_write0 + wx_term0 + write0;
-            let x_proj1 = h_write1 + wx_term1 + write1;
-            let a0 = 1.0 / (1.0 + exp(AllWeights[alog_off + d0]));
-            let a1 = 1.0 / (1.0 + exp(AllWeights[alog_off + d1]));
-            let m_inner0 = a0 * m_prev0 + (1.0 - a0) * x_proj0;
-            let m_inner1 = a1 * m_prev1 + (1.0 - a1) * x_proj1;
-            H_next[h_base_t + slot_offset + d0] = m_inner0;
-            H_next[h_base_t + slot_offset + d1] = m_inner1;
-            workgroupBarrier();
-            var out_acc0 = m_inner0;
-            var out_acc1 = m_inner1;
-            for (var j = 0u; j < d_model; j = j + 1u) {
-                let m_inner_j = H_next[h_base_t + slot_offset + j];
-                out_acc0 = out_acc0 + AllWeights[wout_base + d0 * d_model + j] * m_inner_j;
-                out_acc1 = out_acc1 + AllWeights[wout_base + d1 * d_model + j] * m_inner_j;
-            }
-            let m_candidate0 = out_acc0;
-            let m_candidate1 = out_acc1;
-            let wout_term0 = m_candidate0 - m_inner0;
-            let wout_term1 = m_candidate1 - m_inner1;
-            let proposal_rms_p = sqrt(0.5 * (proposal0 * proposal0 + proposal1 * proposal1));
-            let candidate_rms_p = sqrt(0.5 * (m_candidate0 * m_candidate0 + m_candidate1 * m_candidate1));
-            let retain_avg_p = 0.5 * (retain0 + retain1);
-            let retain_max_p = max(retain0, retain1);
-            if (debug_on) {
-                shared_vals[tid] = h_write0 * h_write0 + h_write1 * h_write1;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let h_write_rms_p = sqrt(shared_vals[0] * inv_d_model + 1e-6);
-                shared_vals[tid] = wx_term0 * wx_term0 + wx_term1 * wx_term1;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let wx_term_rms_p = sqrt(shared_vals[0] * inv_d_model + 1e-6);
-                shared_vals[tid] = write0 * write0 + write1 * write1;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let write_rms_p = sqrt(shared_vals[0] * inv_d_model + 1e-6);
-                shared_vals[tid] = m_inner0 * m_inner0 + m_inner1 * m_inner1;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let m_inner_rms_p = sqrt(shared_vals[0] * inv_d_model + 1e-6);
-                shared_vals[tid] = wout_term0 * wout_term0 + wout_term1 * wout_term1;
-                workgroupBarrier();
-                for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                    if (tid < stride) {
-                        shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                    }
-                    workgroupBarrier();
-                }
-                let wout_term_rms_p = sqrt(shared_vals[0] * inv_d_model + 1e-6);
-                if (tid == 0u) {
-                    let slot_write_base = 640u + slot_idx * 6u;
-                    DebugLog[slot_write_base + 0u] = max(DebugLog[slot_write_base + 0u], h_write_rms_p);
-                    DebugLog[slot_write_base + 1u] = max(DebugLog[slot_write_base + 1u], wx_term_rms_p);
-                    DebugLog[slot_write_base + 2u] = max(DebugLog[slot_write_base + 2u], write_rms_p);
-                    DebugLog[slot_write_base + 3u] = max(DebugLog[slot_write_base + 3u], m_inner_rms_p);
-                    DebugLog[slot_write_base + 4u] = max(DebugLog[slot_write_base + 4u], wout_term_rms_p);
-                    DebugLog[slot_write_base + 5u] = max(DebugLog[slot_write_base + 5u], candidate_rms_p);
-                }
-                workgroupBarrier();
-            }
-            // Diagnostics: replicate the same reductions as the original per-iter block.
-            var local_delta_m_num_p = (m_candidate0 - m_prev0) * (m_candidate0 - m_prev0)
-                                    + (m_candidate1 - m_prev1) * (m_candidate1 - m_prev1);
-            shared_vals[tid] = local_delta_m_num_p;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let delta_m_num_p = shared_vals[0];
-            var local_delta_m_prev_den_p = m_prev0 * m_prev0 + m_prev1 * m_prev1;
-            shared_vals[tid] = local_delta_m_prev_den_p;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let delta_m_prev_den_p = shared_vals[0];
-            let local_delta_m_cand_den_p = m_candidate0 * m_candidate0 + m_candidate1 * m_candidate1;
-            shared_vals[tid] = local_delta_m_cand_den_p;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = shared_vals[tid] + shared_vals[tid + stride];
-                }
-                workgroupBarrier();
-            }
-            let delta_m_cand_den_p = shared_vals[0];
-            let err_m_p = sqrt(delta_m_num_p / max(max(delta_m_prev_den_p, delta_m_cand_den_p), FPM_EPS));
-            let local_max_delta_m_p = max(abs(m_candidate0 - m_prev0), abs(m_candidate1 - m_prev1));
-            shared_vals[tid] = local_max_delta_m_p;
-            workgroupBarrier();
-            for (var stride = WG_SIZE / 2u; stride > 0u; stride = stride >> 1u) {
-                if (tid < stride) {
-                    shared_vals[tid] = max(shared_vals[tid], shared_vals[tid + stride]);
-                }
-                workgroupBarrier();
-            }
-            let iter_max_delta_m_p = shared_vals[0];
-            let upd_num_p = write0 * write0 + write1 * write1;
-            let upd_den_p = m_prev0 * m_prev0 + m_prev1 * m_prev1;
-            let update_ratio_p = sqrt(upd_num_p / (upd_den_p + FPM_EPS));
-            if (tid == 0u) {
-                max_m_delta_seen = max(max_m_delta_seen, iter_max_delta_m_p);
-                max_err_m_seen = max(max_err_m_seen, err_m_p);
-                max_z_seen = max(max_z_seen, z);
-                max_update_ratio_seen = max(max_update_ratio_seen, update_ratio_p);
-                sum_slot_move_seen = sum_slot_move_seen + iter_max_delta_m_p;
-                if (z > FPM_SAT_THRESHOLD) {
-                    write_saturation_seen = write_saturation_seen + 1.0;
-                }
-                let slot_probe_base = 520u + slot_idx * 14u;
-                DebugLog[slot_probe_base + 2u] = max(DebugLog[slot_probe_base + 2u], retain_max_p);
-                DebugLog[slot_probe_base + 3u] = DebugLog[slot_probe_base + 3u] + retain_avg_p;
-                DebugLog[slot_probe_base + 4u] = max(DebugLog[slot_probe_base + 4u], proposal_rms_p);
-                DebugLog[slot_probe_base + 5u] = max(DebugLog[slot_probe_base + 5u], candidate_rms_p);
-            }
-            fpm_m_cache[d0] = m_candidate0;
-            fpm_m_cache[d1] = m_candidate1;
-            workgroupBarrier();
-        }
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        // M write removed: fpm_m_update.wgsl accumulates M += Σ k⊗v after the
+        // full forward pass (once per chunk). The causal prepass already gave each
+        // token access to all past k/v pairs via fpm_ctx without sequential M updates.
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 184.0;
         }
         workgroupBarrier();
 
-        // Each token writes its own converged M snapshot to HistCtx (needed for backward).
-        // M is frozen during the chunk (no intra-chunk carry); all tokens read from MState.
-        // The bridge promotes the last token's HistCtx → MState for inter-chunk carry.
-        if (fpm_write_enabled && d_model == WG_SIZE * 2u) {
-            let working0 = fpm_m_cache[tid];
-            let working1 = fpm_m_cache[tid + WG_SIZE];
-            HistCtx[h_base_t + slot_offset + tid] = working0;
-            HistCtx[h_base_t + slot_offset + tid + WG_SIZE] = working1;
-        }
-        if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+        // HistCtx is NOT overwritten here: it retains the fpm_ctx written by
+        // fpm_causal_attn_fwd and is read by fpm_retain_bwd_p1 during backward.
+        if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {
             DebugLog[8] = 185.0;
         }
         workgroupBarrier();
@@ -1626,14 +1107,13 @@ fn deq_slot_coord_unified_main(
             workgroupBarrier();
         }
 
-    }  // end parallel token block
+    }  // end sequential token loop
 
-    if (debug_on && slot_idx == 0u && tid == 0u && token_idx == 0u) {
+    if (debug_on && slot_idx == 0u && tid == 0u) {
         DebugLog[8] = 201.0;
     }
 
-    // Debug writes guarded to token_idx==0 to avoid races from parallel token workgroups.
-    if (tid == 0u && token_idx == 0u) {
+    if (tid == 0u) {
         max_h_seen = max(max_h_seen, shared_vals[0]);
         let slot_base = 32u + slot_idx * 5u;
         DebugLog[slot_base + 0u] = max_delta_seen;
@@ -1694,36 +1174,4 @@ fn deq_slot_coord_unified_main(
     }
 }
 
-// Reduce HistCtx M snapshots into MState by averaging over the chunk tokens.
-// Runs once after the parallel forward dispatch (replaces copy_buffer_to_buffer).
-// Dispatch: (batch_size, h_slots, 1) — one workgroup per (batch, slot).
-// Each thread handles 2 dimensions (tid and tid+WG_SIZE) since d_model = 2*WG_SIZE.
-@compute @workgroup_size(256, 1, 1)
-fn fpm_m_reduce_main(
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wid: vec3<u32>
-) {
-    let tid = lid.x;
-    let batch_idx = wid.x;
-    let slot_idx = wid.y;
-    if (batch_idx >= shape.batch_size || slot_idx >= shape.h_slots) { return; }
-    if (shape.d_model != WG_SIZE * 2u) { return; }
-
-    let d_model = shape.d_model;
-    let total_elements = shape.h_slots * d_model;
-    let slot_offset = slot_idx * d_model;
-    let mstate_base = batch_idx * total_elements;
-    let n_tokens = max(1u, shape.token_count);
-
-    var sum0 = 0.0;
-    var sum1 = 0.0;
-    for (var t = 0u; t < shape.token_count; t = t + 1u) {
-        let gt = shape.token_start + t;
-        let hctx_base = (batch_idx * shape.seq_len + gt) * total_elements + slot_offset;
-        sum0 = sum0 + HistCtx[hctx_base + tid];
-        sum1 = sum1 + HistCtx[hctx_base + tid + WG_SIZE];
-    }
-
-    MState[mstate_base + slot_offset + tid]           = sum0 / f32(n_tokens);
-    MState[mstate_base + slot_offset + tid + WG_SIZE] = sum1 / f32(n_tokens);
-}
+// fpm_m_reduce_main removed: MState is now updated sequentially inside the forward shader.

@@ -48,10 +48,25 @@ struct SpectralParams {
     _pad2: u32,
 }
 
+/// Uniforms shared by fpm_prepass, fpm_causal_attn_fwd, fpm_m_update, and fpm_retain_bwd_p1.
+/// 8 fields × 4 bytes = 32 bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct FpmPassUniforms {
+    pub d_model: u32,
+    pub h_slots: u32,
+    pub seq_len: u32,
+    pub batch_size: u32,
+    pub fpm_stage: u32,
+    pub alpha_m: f32,
+    pub _p1: u32,
+    pub _p2: u32,
+}
+
 pub struct RustDeqBridge {
     pub h_slots: u32,
     pub slot_coord_unified_pipeline: wgpu::ComputePipeline,
-    pub fpm_m_reduce_pipeline: wgpu::ComputePipeline,
+    // fpm_m_reduce_pipeline removed: sequential M updates inside forward shader.
     pub hist_v2_signal_cache_pipeline: wgpu::ComputePipeline,
     pub hist_v2_project_pipeline: wgpu::ComputePipeline,
     pub hist_v2_temporal_pipeline: wgpu::ComputePipeline,
@@ -80,10 +95,34 @@ pub struct RustDeqBridge {
     /// Snapshot of mstate_buf taken before the forward pass. Needed by the FPM backward because
     /// fpm_m_reduce overwrites mstate_buf with M_out before the backward runs.
     pub m_in_buf: wgpu::Buffer,
+    /// Precomputed g_m_inner_base = dm_const + W_out^T × dm_const, shared across all tokens.
+    /// Layout: [batch, h_slots, d]. Written by fpm_bwd_precomp, read by fpm_bwd_p1.
+    pub fpm_precomp_buf: wgpu::Buffer,
+    /// Staging buffer for the two-pass FPM backward.
+    /// Layout: [h_slots * (batch * seq_len) * (5*d + 1 + RETAIN_RANK)] f32 elements.
+    /// Pass 1 writes per-token gradient contributions; pass 2 reads and applies them.
+    pub fpm_stage_buf: wgpu::Buffer,
     pub signal_cache_buf: wgpu::Buffer,
     pub h_hist_buf: wgpu::Buffer,
     pub hist_ctx_enabled: bool,
     pub fpm_enabled: bool,
+
+    /// Per-token k/v/q buffers computed by fpm_prepass from signal.
+    /// Layout: [batch * seq_len * h_slots * d_model] f32.
+    pub fpm_k_buf: wgpu::Buffer,
+    pub fpm_v_buf: wgpu::Buffer,
+    pub fpm_q_buf: wgpu::Buffer,
+    /// Uniform buffer for FpmPassUniforms (shared by prepass, causal_attn, m_update, bwd_p1).
+    pub fpm_pass_uniform_buf: wgpu::Buffer,
+    /// FPM forward prepass: computes k/v/q = tanh(W * signal) for all tokens.
+    fpm_prepass_pipeline: wgpu::ComputePipeline,
+    fpm_prepass_bg0: wgpu::BindGroup,
+    /// FPM causal attention forward: fpm_ctx_t = M_in*q_t + Σ_{s<t}(v_s·q_t)*k_s.
+    fpm_causal_attn_pipeline: wgpu::ComputePipeline,
+    fpm_causal_attn_bg0: wgpu::BindGroup,
+    /// FPM M-state update: M += Σ_t k_t⊗v_t (cross-chunk carry, stage≥5 only).
+    fpm_m_update_pipeline: wgpu::ComputePipeline,
+    fpm_m_update_bg0: wgpu::BindGroup,
 
     pub bind_group: wgpu::BindGroup,
 }
@@ -126,8 +165,8 @@ pub fn aw_total_bytes(d: u64, h: u64, hist_len: u64) -> u64 {
 
 impl RustDeqBridge {
     fn clean_scratch_stride(d_model: u32, h_slots: u32) -> u32 {
-        let signal = d_model * h_slots;
-        signal * 2 + h_slots * h_slots
+        let signal_span = d_model * h_slots;
+        signal_span * 3 + h_slots * h_slots  // must match shader scratch_stride = 3*d*h + h*h
     }
 
     fn pooled_elements(batch_size: u32, seq_len: u32, d_model: u32) -> u64 {
@@ -313,18 +352,7 @@ impl RustDeqBridge {
                 },
                 cache: None,
             });
-        let fpm_m_reduce_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("FPM M Reduce Pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &unified_shader,
-                entry_point: Some("fpm_m_reduce_main"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &slot_coord_constants,
-                    zero_initialize_workgroup_memory: true,
-                },
-                cache: None,
-            });
+        // fpm_m_reduce_pipeline removed: sequential M updates inside forward shader.
         let hist_signal_cache_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Hist V2 Signal Cache Shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -631,9 +659,9 @@ impl RustDeqBridge {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // MState has shape [batch, h_slots, d_model] — no token dimension.
-        // All tokens in a chunk share the same MState (frozen M from previous chunk).
-        let mstate_bytes = (max_batch_size as u64) * (h_slots as u64) * (d_model as u64) * 4u64;
+        // MState has shape [batch, h_slots, d_model, d_model] — d×d outer-product matrix per slot.
+        // Sequential token loop writes M_t += k_t⊗v_t; each token sees updated M from previous token.
+        let mstate_bytes = (max_batch_size as u64) * (h_slots as u64) * (d_model as u64) * (d_model as u64) * 4u64;
         let mstate_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Hist V2 MState"),
             size: mstate_bytes,
@@ -642,12 +670,35 @@ impl RustDeqBridge {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let fpm_precomp_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM Bwd Precomp (g_m_inner_base)"),
+            size: (max_batch_size as u64) * (h_slots as u64) * (d_model as u64) * 4u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let m_in_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("FPM M_in Snapshot"),
             size: mstate_bytes,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // FPM two-pass backward staging buffer.
+        // Layout: [h_slots * total_tokens * 3 * d_model] f32 elements.
+        // stage_off3(slot, t_abs, field, dim) = (slot * total_tokens + t_abs) * 3 * d + field * d + dim
+        // Fields 0=g_k, 1=g_v, 2=g_q, each of length d_model.
+        // Must match stage_off3 in fpm_retain_bwd_p1.wgsl and fpm_retain_bwd_p2.wgsl.
+        let fpm_stage_bytes = (h_slots as u64)
+            * (max_batch_size as u64)
+            * (max_seq_len as u64)
+            * 3u64
+            * (d_model as u64)
+            * 4u64;
+        let fpm_stage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM Backward Staging"),
+            size: fpm_stage_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let signal_cache_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -967,10 +1018,214 @@ impl RustDeqBridge {
             ],
         });
 
+        // ── FPM forward pass buffers + pipelines ─────────────────────────────────
+        // k/v/q: per-token linear features from signal.
+        // Layout: [batch * seq_len * h_slots * d_model] f32 — same stride as hnext_buf.
+        let fpm_k_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM k_buf"),
+            size: hnext_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fpm_v_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM v_buf"),
+            size: hnext_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fpm_q_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM q_buf"),
+            size: hnext_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fpm_pass_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FPM Pass Uniforms"),
+            size: std::mem::size_of::<FpmPassUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // ── Load FPM forward shaders ──────────────────────────────────────────────
+        let fpm_prepass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FPM Prepass Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../aideen-backbone/src/shaders/fpm_prepass.wgsl").into(),
+            ),
+        });
+        let fpm_causal_attn_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FPM Causal Attn Fwd Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../aideen-backbone/src/shaders/fpm_causal_attn_fwd.wgsl").into(),
+            ),
+        });
+        let fpm_m_update_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FPM M-Update Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../aideen-backbone/src/shaders/fpm_m_update.wgsl").into(),
+            ),
+        });
+
+        // Helper: make a read-only storage binding entry.
+        let ro_buf_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let rw_buf_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uni_buf_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
+        // ── fpm_prepass bind group layout: 6 bindings ────────────────────────────
+        // 0=FpmPassUniforms(U), 1=Scratch(r), 2=AllWeights(r), 3=k_buf(rw), 4=v_buf(rw), 5=q_buf(rw)
+        let fpm_prepass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("FPM Prepass BGL"),
+            entries: &[
+                uni_buf_entry(0),
+                ro_buf_entry(1),
+                ro_buf_entry(2),
+                rw_buf_entry(3),
+                rw_buf_entry(4),
+                rw_buf_entry(5),
+            ],
+        });
+        let fpm_prepass_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FPM Prepass PL"),
+            bind_group_layouts: &[&fpm_prepass_bgl],
+            push_constant_ranges: &[],
+        });
+        let fpm_prepass_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Prepass Pipeline"),
+                layout: Some(&fpm_prepass_pl),
+                module: &fpm_prepass_shader,
+                entry_point: Some("fpm_prepass_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_prepass_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Prepass BG0"),
+            layout: &fpm_prepass_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: fpm_pass_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: scratch_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: all_weights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: fpm_k_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: fpm_v_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: fpm_q_buf.as_entire_binding() },
+            ],
+        });
+
+        // ── fpm_causal_attn_fwd bind group layout: 7 bindings ────────────────────
+        // 0=FpmPassUniforms(U), 1=k_buf(r), 2=v_buf(r), 3=q_buf(r),
+        // 4=Scratch(r), 5=MState(r), 6=HistCtx(rw)
+        let fpm_causal_attn_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("FPM Causal Attn BGL"),
+            entries: &[
+                uni_buf_entry(0),
+                ro_buf_entry(1),
+                ro_buf_entry(2),
+                ro_buf_entry(3),
+                ro_buf_entry(4),
+                ro_buf_entry(5),
+                rw_buf_entry(6),
+            ],
+        });
+        let fpm_causal_attn_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FPM Causal Attn PL"),
+            bind_group_layouts: &[&fpm_causal_attn_bgl],
+            push_constant_ranges: &[],
+        });
+        let fpm_causal_attn_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Causal Attn Fwd Pipeline"),
+                layout: Some(&fpm_causal_attn_pl),
+                module: &fpm_causal_attn_shader,
+                entry_point: Some("fpm_causal_attn_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_causal_attn_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Causal Attn BG0"),
+            layout: &fpm_causal_attn_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: fpm_pass_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: fpm_k_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: fpm_v_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: fpm_q_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: scratch_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: mstate_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: hist_ctx_buf.as_entire_binding() },
+            ],
+        });
+
+        // ── fpm_m_update bind group layout: 4 bindings ───────────────────────────
+        // 0=FpmPassUniforms(U), 1=k_buf(r), 2=v_buf(r), 3=MState(rw)
+        let fpm_m_update_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("FPM M-Update BGL"),
+            entries: &[
+                uni_buf_entry(0),
+                ro_buf_entry(1),
+                ro_buf_entry(2),
+                rw_buf_entry(3),
+            ],
+        });
+        let fpm_m_update_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FPM M-Update PL"),
+            bind_group_layouts: &[&fpm_m_update_bgl],
+            push_constant_ranges: &[],
+        });
+        let fpm_m_update_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM M-Update Pipeline"),
+                layout: Some(&fpm_m_update_pl),
+                module: &fpm_m_update_shader,
+                entry_point: Some("fpm_m_update_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_m_update_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM M-Update BG0"),
+            layout: &fpm_m_update_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: fpm_pass_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: fpm_k_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: fpm_v_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: mstate_buf.as_entire_binding() },
+            ],
+        });
+
         Self {
             h_slots,
             slot_coord_unified_pipeline,
-            fpm_m_reduce_pipeline,
             hist_v2_signal_cache_pipeline,
             hist_v2_project_pipeline,
             hist_v2_temporal_pipeline,
@@ -994,11 +1249,23 @@ impl RustDeqBridge {
             debug_buf,
             hist_ctx_buf,
             mstate_buf,
+            fpm_precomp_buf,
             m_in_buf,
+            fpm_stage_buf,
             signal_cache_buf,
             h_hist_buf,
             hist_ctx_enabled,
             fpm_enabled,
+            fpm_k_buf,
+            fpm_v_buf,
+            fpm_q_buf,
+            fpm_pass_uniform_buf,
+            fpm_prepass_pipeline,
+            fpm_prepass_bg0,
+            fpm_causal_attn_pipeline,
+            fpm_causal_attn_bg0,
+            fpm_m_update_pipeline,
+            fpm_m_update_bg0,
             bind_group,
         }
     }
@@ -1431,15 +1698,36 @@ impl RustDeqBridge {
         let fpm_stage = shape.fpm_stage;
         let fpm_read_enabled = self.fpm_enabled && fpm_stage >= 2;
         let fpm_persist_enabled = self.fpm_enabled && fpm_stage >= 5;
-        // Save M_in snapshot before the forward overwrites mstate_buf via fpm_m_reduce.
-        // The FPM backward needs the frozen M at chunk start (M_in), not M_out.
+        // Save M_in snapshot before the forward updates mstate_buf.
+        // The FPM backward needs M at chunk start; m_update adds to it after forward.
         if fpm_persist_enabled {
             let mstate_bytes =
-                (shape.batch_size as u64) * (shape.h_slots as u64) * (shape.d_model as u64) * 4u64;
+                (shape.batch_size as u64) * (shape.h_slots as u64)
+                * (shape.d_model as u64) * (shape.d_model as u64) * 4u64;
             encoder.copy_buffer_to_buffer(&self.mstate_buf, 0, &self.m_in_buf, 0, mstate_bytes);
         }
+
+        // Write FpmPassUniforms for prepass / causal_attn / m_update / bwd_p1.
+        if self.fpm_enabled {
+            let fpm_uniforms = FpmPassUniforms {
+                d_model: shape.d_model,
+                h_slots: shape.h_slots,
+                seq_len: shape.seq_len,
+                batch_size: shape.batch_size,
+                fpm_stage: shape.fpm_stage,
+                alpha_m: shape.fpm_alpha_m,
+                _p1: 0,
+                _p2: 0,
+            };
+            queue.write_buffer(
+                &self.fpm_pass_uniform_buf,
+                0,
+                bytemuck::bytes_of(&fpm_uniforms),
+            );
+        }
         let fpm_slot_stride = if fpm_read_enabled {
-            let slot_stride = (shape.h_slots as u64) * (shape.d_model as u64) * 4u64;
+            // Stride between slots in MState: d_model * d_model floats per slot.
+            let slot_stride = (shape.d_model as u64) * (shape.d_model as u64) * 4u64;
             Some(slot_stride)
         } else {
             None
@@ -1478,8 +1766,8 @@ impl RustDeqBridge {
             });
             cpass.set_pipeline(&self.slot_coord_unified_pipeline);
             cpass.set_bind_group(0, &self.bind_group, &[]);
-            // Z dimension = token_count: K tokens processed in parallel, each in its own workgroup.
-            cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), shape.token_count.max(1));
+            // Z dimension = 1: sequential token loop inside the shader processes all tokens.
+            cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), 1);
         }
         {
             if self.hist_ctx_enabled {
@@ -1505,17 +1793,43 @@ impl RustDeqBridge {
                 shape.token_count.max(1),
             );
         }
-        // FPM post-dispatch: average all K token M snapshots from HistCtx → mstate_buf.
-        // With parallel token processing all tokens see the same frozen M; the averaged M
-        // across the chunk is a better representative state than any single token's snapshot.
-        if fpm_persist_enabled {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("FPM M Reduce Pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.fpm_m_reduce_pipeline);
-            cpass.set_bind_group(0, &self.bind_group, &[]);
-            cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), 1);
+        // ── FPM post-forward passes ───────────────────────────────────────────────
+        // These run AFTER the DEQ forward so they read the signal written to Scratch.
+        // Prepass computes k/v/q; causal_attn writes fpm_ctx to HistCtx for the NEXT
+        // chunk; m_update accumulates MState for cross-chunk carry (stage≥5 only).
+        if self.fpm_enabled {
+            let total_tokens = shape.batch_size * shape.token_count;
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("FPM Prepass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.fpm_prepass_pipeline);
+                cpass.set_bind_group(0, &self.fpm_prepass_bg0, &[]);
+                cpass.dispatch_workgroups(shape.h_slots.max(1), total_tokens.max(1), 1);
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("FPM Causal Attn Fwd"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.fpm_causal_attn_pipeline);
+                cpass.set_bind_group(0, &self.fpm_causal_attn_bg0, &[]);
+                cpass.dispatch_workgroups(shape.h_slots.max(1), total_tokens.max(1), 1);
+            }
+            if fpm_persist_enabled {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("FPM M-Update"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.fpm_m_update_pipeline);
+                cpass.set_bind_group(0, &self.fpm_m_update_bg0, &[]);
+                cpass.dispatch_workgroups(
+                    (shape.h_slots * shape.d_model).max(1),
+                    shape.batch_size.max(1),
+                    1,
+                );
+            }
         }
         encoder
     }

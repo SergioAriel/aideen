@@ -195,6 +195,79 @@ fn fused_fpm_stage_wx_partial_main(@builtin(global_invocation_id) gid: vec3<u32>
     fpm_wx_partial[block * d + dim] = grad;
 }
 
+// ── Factored W_out gradient (replaces partial+reduce for batch_size=1) ────────────────────────
+//
+// dm_const[slot, row] = fpm_dm_buf[slot * d + row] is IDENTICAL for all tokens
+// (P1 writes tbptt_carry/T into every token slot, verified by construction).
+//
+// Instead of the outer-product+sum over all (token, slot) pairs (which causes 135× read
+// amplification across 32768 WGs), factor the computation:
+//   dW_out[row, col] = (1/n_entries) * sum_slot dm_const[slot, row] * sum_t minner[t, slot, col]
+//
+// Step 1: fpm_minner_colsum_main — sum fpm_minner_buf over t for each (slot, col).
+//   Dispatch: (h, d/64, 1)  @workgroup_size(64, 1, 1).
+//   Writes minner_sum[slot, col] into fpm_wout_partial[slot * d + col] (first h*d elements).
+//   Access pattern: for fixed t_abs, consecutive col lanes read stride-1 → perfectly coalesced.
+//
+// Step 2: fpm_wout_factored_main — outer product dm_const × minner_sum → dW_out.
+//   Dispatch: (d/16, d/16, 1)  @workgroup_size(16, 16, 1).
+//   Reads only 2*h*d ≈ 16KB unique data (fully L1-cached); writes d*d = 1MB.
+
+@compute
+@workgroup_size(64, 1, 1)
+fn fpm_minner_colsum_main(
+    @builtin(workgroup_id)          wid: vec3<u32>,
+    @builtin(local_invocation_id)   lid: vec3<u32>,
+) {
+    let slot = wid.x;
+    let col  = wid.y * 64u + lid.x;
+    let d = params.d_model;
+    let h = params.h_slots;
+    let total_tokens = params.batch_size * params.seq_len;
+    if (slot >= h || col >= d) { return; }
+
+    var sum = 0.0;
+    for (var t_abs = 0u; t_abs < total_tokens; t_abs = t_abs + 1u) {
+        // Access: fpm_minner_buf[t_abs * h * d + slot * d + col].
+        // For fixed t_abs: consecutive col lanes read consecutive addresses → stride-1 coalesced.
+        sum = sum + fpm_minner_buf[fpm_off(t_abs, slot, d, h) + col];
+    }
+    // Store into fpm_wout_partial[slot * d + col] (first h * d entries, reused as temp buffer).
+    fpm_wout_partial[slot * d + col] = sum;
+}
+
+@compute
+@workgroup_size(16, 16, 1)
+fn fpm_wout_factored_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let col = gid.x;
+    let row = gid.y;
+    let d = params.d_model;
+    let h = params.h_slots;
+    if (row >= d || col >= d) { return; }
+
+    let n_entries = max(1.0, f32(params.batch_size * params.seq_len * h));
+    var grad = 0.0;
+    for (var slot = 0u; slot < h; slot = slot + 1u) {
+        // dm_const is token-invariant: read the t_abs=0 slice (fpm_off(0, slot, d, h) = slot * d).
+        let dm   = fpm_dm_buf[slot * d + row];
+        // minner_sum was written by fpm_minner_colsum_main into fpm_wout_partial[slot * d + col].
+        let msum = fpm_wout_partial[slot * d + col];
+        grad = grad + dm * msum;
+    }
+    grad = grad / n_entries;
+
+    let idx = aw_wout_base(d, h) + row * d + col;
+    let clip = 0.5;
+    let wd_factor = 1.0 - params.lr * params.weight_decay;
+    let raw_step = params.lr * grad;
+    if (params.grad_accum_mode == 1u) {
+        AllGradients[idx] = AllGradients[idx] + raw_step;
+    } else {
+        let before = AllWeights[idx];
+        AllWeights[idx] = before * wd_factor - clamp(raw_step, -clip, clip);
+    }
+}
+
 @compute
 @workgroup_size(64, 1, 1)
 fn fused_fpm_stage_wx_reduce_main(@builtin(global_invocation_id) gid: vec3<u32>) {

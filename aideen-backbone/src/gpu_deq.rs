@@ -141,11 +141,23 @@ pub struct GpuDeqBackend {
     fused_update_hist_forget_pipeline: wgpu::ComputePipeline,
     fused_update_apply_grad_pipeline: wgpu::ComputePipeline,
     fpm_retain_bwd_pipeline: wgpu::ComputePipeline,
+    fpm_bwd_precomp_pipeline: wgpu::ComputePipeline,
+    // New causal-attention backward pipelines (replaces old fpm_retain_bwd_p1_pipeline).
+    fpm_bwd_gkgv_pipeline: wgpu::ComputePipeline,  // anti-causal pass
+    fpm_bwd_gq_pipeline: wgpu::ComputePipeline,     // causal pass
+    fpm_retain_bwd_p2_pipeline: wgpu::ComputePipeline,
     fpm_shared_wout_pipeline: wgpu::ComputePipeline,
     fpm_shared_wx_pipeline: wgpu::ComputePipeline,
     fpm_shared_wout_partial_pipeline: wgpu::ComputePipeline,
     fpm_shared_wx_partial_pipeline: wgpu::ComputePipeline,
+    fpm_minner_colsum_pipeline: wgpu::ComputePipeline,
+    fpm_wout_factored_pipeline: wgpu::ComputePipeline,
     fpm_retain_bwd_bg0: wgpu::BindGroup,
+    fpm_bwd_precomp_bg0: wgpu::BindGroup,
+    fpm_bwd_new_p1_bg0: wgpu::BindGroup,    // 7-binding: FpmPassUniforms+k+v+q+adj_v+HistCtx+stage
+    fpm_bwd_new_p2_bg0: wgpu::BindGroup,    // 6-binding: FpmBwdUniforms+k+v+q+Scratch+stage
+    fpm_bwd_new_p2_bg1: wgpu::BindGroup,    // 2-binding: AllGradients+AllWeights
+    fpm_retain_bwd_p1_bg1: wgpu::BindGroup, // AllWeights read-only — used by precomp pipeline
     fpm_shared_bg0: wgpu::BindGroup,
     staged_picard_bg: wgpu::BindGroup,
     staged_picard_bg_alt: wgpu::BindGroup,
@@ -580,6 +592,24 @@ impl GpuDeqBackend {
                 include_str!("shaders/fused_fpm_retain_bwd.wgsl").into(),
             ),
         });
+        let fpm_bwd_precomp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FPM Bwd Precomp Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/fpm_bwd_precomp.wgsl").into(),
+            ),
+        });
+        let fpm_retain_bwd_p1_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FPM Backward Pass 1 Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/fpm_retain_bwd_p1.wgsl").into(),
+            ),
+        });
+        let fpm_retain_bwd_p2_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FPM Backward Pass 2 Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/fpm_retain_bwd_p2.wgsl").into(),
+            ),
+        });
         let fpm_shared_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("FPM Shared Carrier Backward Shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -880,6 +910,138 @@ impl GpuDeqBackend {
                     },
                 ],
             });
+        // fpm_bwd_precomp_bg0_layout: 3 bindings — uniforms, tbptt_carry(r), precomp_buf(rw).
+        let fpm_bwd_precomp_bg0_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("FPM Bwd Precomp BG0 Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                ],
+            });
+        // fpm_retain_bwd_p1_bg0_layout: 7 bindings for new causal-attn backward P1.
+        // 0=FpmPassUniforms(U), 1=k_buf(r), 2=v_buf(r), 3=q_buf(r),
+        // 4=adj_v_buf(r), 5=HistCtx(r), 6=stage_buf(rw)
+        let fpm_retain_bwd_p1_bg0_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("FPM Bwd P1 BG0 Layout (causal-attn)"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                ],
+            });
+        // fpm_retain_bwd_p1_bg1_layout: AllWeights read-only — used by precomp pipeline.
+        let fpm_retain_bwd_p1_bg1_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("FPM Bwd P1 BG1 Layout (AllWeights read-only)"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                }],
+            });
+        // fpm_retain_bwd_p2_bg0_layout: 6 bindings for new causal-attn backward P2.
+        // 0=FpmBwdUniforms(U), 1=k_buf(r), 2=v_buf(r), 3=q_buf(r), 4=Scratch(r), 5=stage_buf(r)
+        let fpm_retain_bwd_p2_bg0_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("FPM Bwd P2 BG0 Layout (causal-attn)"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                ],
+            });
+        // fpm_bwd_p2_bg1_layout: 2 bindings — AllGradients(rw) + AllWeights(rw) for P2 group 1.
+        let fpm_bwd_p2_bg1_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("FPM Bwd P2 BG1 Layout (AllGradients+AllWeights)"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                ],
+            });
+
         let fpm_shared_bg0_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("FPM Shared Carrier BG0 Layout"),
@@ -1325,6 +1487,60 @@ impl GpuDeqBackend {
                 compilation_options: Default::default(),
                 cache: None,
             });
+        // FPM backward precomp pipeline: computes g_m_inner_base once per chunk.
+        let fpm_bwd_precomp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FPM Bwd Precomp PL"),
+            bind_group_layouts: &[&fpm_bwd_precomp_bg0_layout, &fpm_retain_bwd_p1_bg1_layout],
+            push_constant_ranges: &[],
+        });
+        let fpm_bwd_precomp_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Bwd Precomp Pipeline"),
+                layout: Some(&fpm_bwd_precomp_pl),
+                module: &fpm_bwd_precomp_shader,
+                entry_point: Some("fpm_bwd_precomp_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        // New causal-attention backward pipelines.
+        // Both entry points share the same bind group layout (group 0 only).
+        let fpm_bwd_p1_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FPM Bwd P1 PL (causal-attn)"),
+            bind_group_layouts: &[&fpm_retain_bwd_p1_bg0_layout],
+            push_constant_ranges: &[],
+        });
+        let fpm_bwd_gkgv_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Bwd gkgv Pipeline (anti-causal)"),
+                layout: Some(&fpm_bwd_p1_pl),
+                module: &fpm_retain_bwd_p1_shader,
+                entry_point: Some("fpm_causal_bwd_gkgv_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_bwd_gq_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Bwd gq Pipeline (causal)"),
+                layout: Some(&fpm_bwd_p1_pl),
+                module: &fpm_retain_bwd_p1_shader,
+                entry_point: Some("fpm_causal_bwd_gq_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_retain_bwd_p2_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("FPM Bwd P2 PL (causal-attn)"),
+            bind_group_layouts: &[&fpm_retain_bwd_p2_bg0_layout, &fpm_bwd_p2_bg1_layout],
+            push_constant_ranges: &[],
+        });
+        let fpm_retain_bwd_p2_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Backward Pass 2 Pipeline"),
+                layout: Some(&fpm_retain_bwd_p2_pl),
+                module: &fpm_retain_bwd_p2_shader,
+                entry_point: Some("fpm_causal_bwd_weights_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let fpm_shared_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("FPM Shared Carrier PL"),
             bind_group_layouts: &[&fpm_shared_bg0_layout, &fused_update_bg1_layout],
@@ -1363,6 +1579,24 @@ impl GpuDeqBackend {
                 layout: Some(&fpm_shared_pl),
                 module: &fpm_shared_shader,
                 entry_point: Some("fused_fpm_stage_wx_partial_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_minner_colsum_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Minner ColSum Pipeline"),
+                layout: Some(&fpm_shared_pl),
+                module: &fpm_shared_shader,
+                entry_point: Some("fpm_minner_colsum_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let fpm_wout_factored_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("FPM Wout Factored Pipeline"),
+                layout: Some(&fpm_shared_pl),
+                module: &fpm_shared_shader,
+                entry_point: Some("fpm_wout_factored_main"),
                 compilation_options: Default::default(),
                 cache: None,
             });
@@ -1797,7 +2031,7 @@ impl GpuDeqBackend {
         });
         let tbptt_carry_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("TBPTT Carry Buffer"),
-            size: (forward_batch_cap as u64) * (config.h_slots as u64) * (config.d_r as u64) * 4u64,
+            size: (forward_batch_cap as u64) * (config.h_slots as u64) * (config.d_r as u64) * (config.d_r as u64) * 4u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2167,6 +2401,62 @@ impl GpuDeqBackend {
                 },
             ],
         });
+        // FPM backward precomp bind group: uniforms | tbptt_carry(r) | precomp_buf(rw)
+        let fpm_bwd_precomp_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Bwd Precomp BG0"),
+            layout: &fpm_bwd_precomp_bg0_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: fused_update_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: tbptt_carry_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bridge.fpm_precomp_buf.as_entire_binding() },
+            ],
+        });
+        // New causal-attention backward bind groups.
+        // P1 bg0: FpmPassUniforms(U) | k_buf(r) | v_buf(r) | q_buf(r) |
+        //         adj_v_buf(r) | HistCtx(r) | stage_buf(rw)
+        let fpm_bwd_new_p1_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Bwd P1 BG0 (causal-attn)"),
+            layout: &fpm_retain_bwd_p1_bg0_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: bridge.fpm_pass_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bridge.fpm_k_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bridge.fpm_v_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: bridge.fpm_q_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: adj_v_out_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: bridge.hist_ctx_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: bridge.fpm_stage_buf.as_entire_binding() },
+            ],
+        });
+        // P1 bg1 (AllWeights read-only): kept for precomp pipeline compatibility.
+        let fpm_retain_bwd_p1_bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Bwd P1 BG1 (AllWeights r/o)"),
+            layout: &fpm_retain_bwd_p1_bg1_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: bridge.all_weights_buf.as_entire_binding() },
+            ],
+        });
+        // P2 bg0: FpmBwdUniforms(U) | k_buf(r) | v_buf(r) | q_buf(r) | Scratch(r) | stage_buf(r)
+        let fpm_bwd_new_p2_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Bwd P2 BG0 (causal-attn)"),
+            layout: &fpm_retain_bwd_p2_bg0_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: fused_update_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bridge.fpm_k_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bridge.fpm_v_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: bridge.fpm_q_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: bridge.scratch_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: bridge.fpm_stage_buf.as_entire_binding() },
+            ],
+        });
+        // P2 bg1: AllGradients(rw) | AllWeights(rw)
+        let fpm_bwd_new_p2_bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FPM Bwd P2 BG1 (AllGradients+AllWeights)"),
+            layout: &fpm_bwd_p2_bg1_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: all_gradients_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bridge.all_weights_buf.as_entire_binding() },
+            ],
+        });
         let fpm_shared_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("FPM Shared Carrier BG0"),
             layout: &fpm_shared_bg0_layout,
@@ -2327,11 +2617,22 @@ impl GpuDeqBackend {
             fused_update_hist_forget_pipeline,
             fused_update_apply_grad_pipeline,
             fpm_retain_bwd_pipeline,
+            fpm_bwd_precomp_pipeline,
+            fpm_bwd_gkgv_pipeline,
+            fpm_bwd_gq_pipeline,
+            fpm_retain_bwd_p2_pipeline,
             fpm_shared_wout_pipeline,
             fpm_shared_wx_pipeline,
             fpm_shared_wout_partial_pipeline,
             fpm_shared_wx_partial_pipeline,
+            fpm_minner_colsum_pipeline,
+            fpm_wout_factored_pipeline,
             fpm_retain_bwd_bg0,
+            fpm_bwd_precomp_bg0,
+            fpm_bwd_new_p1_bg0,
+            fpm_bwd_new_p2_bg0,
+            fpm_bwd_new_p2_bg1,
+            fpm_retain_bwd_p1_bg1,
             fpm_shared_bg0,
             staged_picard_bg,
             staged_picard_bg_alt,
@@ -2440,6 +2741,7 @@ impl GpuDeqBackend {
         encoder.clear_buffer(&self.bridge.hist_ctx_buf, 0, None);
         encoder.clear_buffer(&self.bridge.mstate_buf, 0, None);
         encoder.clear_buffer(&self.bridge.m_in_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.fpm_stage_buf, 0, None);
         // FPM/H_hist uses the same buffer (binding 11) as persistent slow memory.
         // Must reset on document boundaries — otherwise slow memory leaks across epoch boundaries.
         encoder.clear_buffer(&self.bridge.h_hist_buf, 0, None);
@@ -2932,7 +3234,12 @@ impl GpuDeqBackend {
         // path here would train against stale/OOB activations. Route
         // this mode through the clean adjoint until its dedicated backward is
         // rewritten against the live forward contract.
-        if deq_only_mode {
+        //
+        // FPM path also uses the clean adjoint: gcomb/gmix_gscore/accum in the staged
+        // adjoint only update Wq/Wk/Wv/Wo, which are unused in the forward when
+        // NO_SLOT_ATTN=1. The clean adjoint produces v* in adj_v_out_buf (slot-major),
+        // which stage1a reads directly — no intermediate needed. This saves ~240ms/chunk.
+        if deq_only_mode || self.bridge.fpm_enabled {
             return self.run_clean_adjoint_picard_no_readback(
                 seq_len,
                 damping,
@@ -3747,7 +4054,12 @@ impl GpuDeqBackend {
         // slot_attn_enabled mirrors the forward shader condition: residual_alpha > -1.5.
         // When false (e.g. AIDEEN_NO_SLOT_ATTN=1), skip all stage4 attention weight backward
         // kernels — they compute zero gradients for structurally-dead Wq/Wk/Wv/Wo/Win weights.
-        let slot_attn_enabled = runtime_cfg.residual_alpha_uniform > -1.5;
+        //
+        // When fpm_enabled=true, the backward uses the clean adjoint (not staged Picard), so
+        // fused_mix_buf is NOT filled. Stage4 reads fused_mix_buf and would apply garbage
+        // gradients to Wq/Wk/Wv/Wo, causing divergence. Skip stage4 when FPM is active.
+        let slot_attn_enabled = runtime_cfg.residual_alpha_uniform > -1.5
+            && !self.bridge.fpm_enabled;
         let hist_gated = self.cfg_hist_gated
             && !deq_only
             && !self.bridge.fpm_enabled;
@@ -3943,61 +4255,43 @@ impl GpuDeqBackend {
                     add_pass!(&self.fused_update_stage4_bias_pipeline, d.div_ceil(64), 1);
                 }
             }
-            // FPM memory backward: dispatch after all other update stages and before any
-            // apply_grad pass so shared-parameter gradients participate in the same update.
-            // One workgroup per slot, WG_SIZE=64. Uses separate bind groups.
+            // FPM causal-attention backward: three-pass parallel design.
+            // P1-gkgv: anti-causal pass — computes g_k and g_v for each source token.
+            // P1-gq:   causal pass    — computes g_q for each target token.
+            // P2:      weight gradient accumulation + apply for W_delta, W_v, W_q, b_delta.
             if self.bridge.fpm_enabled {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("FPM Memory Bwd"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.fpm_retain_bwd_pipeline);
-                pass.set_bind_group(0, &self.fpm_retain_bwd_bg0, &[]);
-                pass.set_bind_group(1, &self.fused_update_bg1, &[]);
-                pass.dispatch_workgroups(hs, 1, 1);
-                drop(pass);
-
-                let n_entries = batch_size * seq_len * hs;
-                let fpm_blocks = (n_entries + 64 - 1) / 64;
-
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("FPM Shared Wout Partial"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.fpm_shared_wout_partial_pipeline);
-                pass.set_bind_group(0, &self.fpm_shared_bg0, &[]);
-                pass.set_bind_group(1, &self.fused_update_bg1, &[]);
-                pass.dispatch_workgroups(d.div_ceil(16), d.div_ceil(16), fpm_blocks);
-                drop(pass);
-
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("FPM Shared Wout Reduce"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.fpm_shared_wout_pipeline);
-                pass.set_bind_group(0, &self.fpm_shared_bg0, &[]);
-                pass.set_bind_group(1, &self.fused_update_bg1, &[]);
-                pass.dispatch_workgroups(d.div_ceil(16), d.div_ceil(16), 1);
-                drop(pass);
-
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("FPM Shared Wx Partial"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.fpm_shared_wx_partial_pipeline);
-                pass.set_bind_group(0, &self.fpm_shared_bg0, &[]);
-                pass.set_bind_group(1, &self.fused_update_bg1, &[]);
-                pass.dispatch_workgroups(d.div_ceil(64), fpm_blocks, 1);
-                drop(pass);
-
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("FPM Shared Wx Reduce"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.fpm_shared_wx_pipeline);
-                pass.set_bind_group(0, &self.fpm_shared_bg0, &[]);
-                pass.set_bind_group(1, &self.fused_update_bg1, &[]);
-                pass.dispatch_workgroups(d.div_ceil(64), 1, 1);
+                let total_tokens = batch_size * seq_len;
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("FPM Bwd P1-gkgv (anti-causal)"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.fpm_bwd_gkgv_pipeline);
+                    pass.set_bind_group(0, &self.fpm_bwd_new_p1_bg0, &[]);
+                    pass.dispatch_workgroups(hs, total_tokens, 1);
+                    drop(pass);
+                }
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("FPM Bwd P1-gq (causal)"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.fpm_bwd_gq_pipeline);
+                    pass.set_bind_group(0, &self.fpm_bwd_new_p1_bg0, &[]);
+                    pass.dispatch_workgroups(hs, total_tokens, 1);
+                    drop(pass);
+                }
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("FPM Bwd P2 (weight grad accumulation)"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.fpm_retain_bwd_p2_pipeline);
+                    pass.set_bind_group(0, &self.fpm_bwd_new_p2_bg0, &[]);
+                    pass.set_bind_group(1, &self.fpm_bwd_new_p2_bg1, &[]);
+                    pass.dispatch_workgroups(hs, d, 1);
+                    drop(pass);
+                }
             }
             if grad_accum_mode == 1 && apply_accum {
                 add_pass!(
@@ -4367,52 +4661,56 @@ impl GpuDeqBackend {
                 }
             }
             if self.bridge.fpm_enabled {
-                let n_entries = batch_size * seq_len * hs;
-                let fpm_blocks = (n_entries + 64 - 1) / 64;
-                run_stage_3d(
-                    &self.device,
-                    &self.queue,
-                    "fpm_shared_wout_partial",
-                    &self.fpm_shared_wout_partial_pipeline,
-                    &self.fpm_shared_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    fpm_blocks,
-                    profile_fused,
+                let total_tokens = batch_size * seq_len;
+                // P1-gkgv and P1-gq use a single bind group (no bg1).
+                // Inline the dispatch instead of using run_stage (which always sets bg1).
+                let run_stage_1bg = |device: &wgpu::Device,
+                                     queue: &wgpu::Queue,
+                                     label: &str,
+                                     pipeline: &wgpu::ComputePipeline,
+                                     bg0: &wgpu::BindGroup,
+                                     x: u32,
+                                     y: u32,
+                                     profile: bool| {
+                    let t0 = std::time::Instant::now();
+                    let mut encoder = device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some(label) }
+                    );
+                    {
+                        let mut pass = encoder.begin_compute_pass(
+                            &wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None }
+                        );
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, bg0, &[]);
+                        pass.dispatch_workgroups(x, y, 1);
+                    }
+                    queue.submit(Some(encoder.finish()));
+                    if profile {
+                        device.poll(wgpu::Maintain::Wait);
+                        eprintln!("[FUSED-PROFILE] {label}: {} ms", t0.elapsed().as_millis());
+                    }
+                };
+                run_stage_1bg(
+                    &self.device, &self.queue,
+                    "fpm_bwd_p1_gkgv",
+                    &self.fpm_bwd_gkgv_pipeline,
+                    &self.fpm_bwd_new_p1_bg0,
+                    hs, total_tokens, profile_fused,
+                );
+                run_stage_1bg(
+                    &self.device, &self.queue,
+                    "fpm_bwd_p1_gq",
+                    &self.fpm_bwd_gq_pipeline,
+                    &self.fpm_bwd_new_p1_bg0,
+                    hs, total_tokens, profile_fused,
                 );
                 run_stage(
-                    &self.device,
-                    &self.queue,
-                    "fpm_shared_wout_reduce",
-                    &self.fpm_shared_wout_pipeline,
-                    &self.fpm_shared_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(16),
-                    d.div_ceil(16),
-                    profile_fused,
-                );
-                run_stage(
-                    &self.device,
-                    &self.queue,
-                    "fpm_shared_wx_partial",
-                    &self.fpm_shared_wx_partial_pipeline,
-                    &self.fpm_shared_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(64),
-                    fpm_blocks,
-                    profile_fused,
-                );
-                run_stage(
-                    &self.device,
-                    &self.queue,
-                    "fpm_shared_wx_reduce",
-                    &self.fpm_shared_wx_pipeline,
-                    &self.fpm_shared_bg0,
-                    &self.fused_update_bg1,
-                    d.div_ceil(64),
-                    1,
-                    profile_fused,
+                    &self.device, &self.queue,
+                    "fpm_bwd_p2",
+                    &self.fpm_retain_bwd_p2_pipeline,
+                    &self.fpm_bwd_new_p2_bg0,
+                    &self.fpm_bwd_new_p2_bg1,
+                    hs, d, profile_fused,
                 );
             }
             if grad_accum_mode == 1 && apply_accum {
@@ -5179,6 +5477,26 @@ impl GpuDeqBackend {
         epsilon: f32,
         debug_enable: bool,
     ) -> Result<(), &'static str> {
+        // Safety cap: batch_size > 4 on Metal submits ~10-20 seconds of GPU work in a single
+        // command buffer. macOS thermal management cannot keep pace → system overheats and shuts
+        // down. Always use AIDEEN_BATCH_SIZE=1 (default) with AIDEEN_GRAD_ACCUM=N instead.
+        // We warn here but do not hard-cap so that non-Metal (Vulkan/WGPU-DX) can still run
+        // larger batches on discrete GPUs if the user explicitly configured it.
+        const THERMAL_WARN_BATCH: u32 = 4;
+        if batch_size > THERMAL_WARN_BATCH {
+            // Only warn once per process to avoid log spam.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "\x1b[33m[AIDEEN] WARNING: AIDEEN_BATCH_SIZE={} exceeds safe Metal limit ({}). \
+                     The GPU will run at 100% for an extended period and may cause thermal shutdown. \
+                     Use AIDEEN_BATCH_SIZE=1 with AIDEEN_GRAD_ACCUM={} instead.\x1b[0m",
+                    batch_size, THERMAL_WARN_BATCH, batch_size
+                );
+            }
+        }
+
         let shape = self.build_compute_shape(
             batch_size,
             seq_len,
@@ -5190,6 +5508,13 @@ impl GpuDeqBackend {
 
         self.bridge
             .run_forward_gpu_only(&self.device, &self.queue, &shape);
+
+        // Yield to OS after large submits so the thermal management system can react.
+        // poll(Poll) is non-blocking: it drains wgpu callbacks without stalling the CPU.
+        if batch_size > THERMAL_WARN_BATCH {
+            self.device.poll(wgpu::Maintain::Poll);
+        }
+
         Ok(())
     }
 }

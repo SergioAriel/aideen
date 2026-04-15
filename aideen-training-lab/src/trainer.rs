@@ -659,6 +659,10 @@ impl Trainer {
     fn default_hist_min_iters() -> u32 {
         if Self::clean_deq_mode_active() || Self::slot_coord_mode_active() {
             1
+        } else if Self::effective_fpm_enabled() {
+            // FPM provides its own stable memory mechanism and converges reliably at 12 iters.
+            // HIST_CTX needed 20+ for stable injection; FPM does not have that constraint.
+            12
         } else {
             20
         }
@@ -1525,6 +1529,21 @@ impl Trainer {
             cfg_lr_plateau_min_lr_override: Self::env_f32("AIDEEN_LR_PLATEAU_MIN_LR"),
         };
         trainer.apply_experimental_profile_from_env();
+
+        // Warn early if batch_size > 4 — sustained GPU load causes thermal shutdown on
+        // Apple Silicon and other integrated GPU systems. Use AIDEEN_GRAD_ACCUM instead.
+        #[cfg(feature = "wgpu")]
+        if trainer.cfg_fwd_batch_size > 4 {
+            eprintln!(
+                "\x1b[33m[AIDEEN] WARNING: AIDEEN_BATCH_SIZE={} may cause thermal overload on \
+                 integrated GPUs (Apple Silicon, iGPU). The system may overheat and shut down.\n\
+                 \x1b[33m         Use AIDEEN_BATCH_SIZE=1 AIDEEN_GRAD_ACCUM={} for equivalent \
+                 gradient scaling without the thermal risk.\x1b[0m",
+                trainer.cfg_fwd_batch_size,
+                trainer.cfg_fwd_batch_size,
+            );
+        }
+
         trainer
     }
 

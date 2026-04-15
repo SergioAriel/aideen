@@ -64,6 +64,7 @@ impl GpuLmHeadTrainer {
             .config
             .num_samples
             .max(targets.len())
+            .min(self.vocab_size)  // never request more unique samples than vocab allows
             .min(self.sample_capacity)
             .min(MAX_SHADER_SAMPLES);
         self.sampled_indices_reuse.clear();
