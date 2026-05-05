@@ -266,6 +266,39 @@ fn run_large_file(
         }
     }
 
+    if std::env::var("AIDEEN_SYSTEM_COST_AUDIT")
+        .ok()
+        .map(|v| {
+            let vl = v.trim().to_ascii_lowercase();
+            vl == "1" || vl == "true" || vl == "yes"
+        })
+        .unwrap_or(false)
+    {
+        let corpus_mb = corpus
+            .as_ref()
+            .map(|c| c.len() as f64 / 1_048_576.0)
+            .unwrap_or(0.0);
+        let token_bin_mb = fs::metadata(&bin_path)
+            .map(|m| m.len() as f64 / 1_048_576.0)
+            .unwrap_or(0.0);
+        let batch_size = std::env::var("AIDEEN_BATCH_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let active_window_tokens = batch_size * tok.config.ctx_len;
+        let active_window_mb =
+            (active_window_tokens * std::mem::size_of::<u32>()) as f64 / 1_048_576.0;
+        eprintln!(
+            "[HOST-MEM] corpus_text={:.2}MiB token_bin={:.2}MiB active_token_window={:.3}MiB ctx_len={} batch={} note=corpus_text is resident only while token cache is built or char tokenizer needs it",
+            corpus_mb,
+            token_bin_mb,
+            active_window_mb,
+            tok.config.ctx_len,
+            batch_size,
+        );
+    }
+
     let lr = std::env::var("AIDEEN_LR")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())

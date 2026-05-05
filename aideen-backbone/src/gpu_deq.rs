@@ -216,6 +216,60 @@ pub struct GpuDeqBackend {
 }
 
 impl GpuDeqBackend {
+    pub fn estimated_buffer_bytes(&self) -> u64 {
+        let bridge = &self.bridge;
+        let bridge_bytes = bridge.uniform_buf.size()
+            + bridge.s_buf.size()
+            + bridge.all_weights_buf.size()
+            + bridge.hcurr_buf.size()
+            + bridge.hnext_buf.size()
+            + bridge.scratch_buf.size()
+            + bridge.hpooled_buf.size()
+            + bridge.assoc_pooled_buf.size()
+            + bridge.debug_buf.size()
+            + bridge.hist_ctx_buf.size()
+            + bridge.mstate_buf.size()
+            + bridge.prev_hstar_buf.size()
+            + bridge.assoc_buf.size()
+            + bridge.assoc_persistent_buf.size()
+            + bridge.assoc_hist_buf.size()
+            + bridge.assoc_read_buf.size()
+            + bridge.signal_cache_buf.size()
+            + bridge.h_hist_buf.size();
+        let anderson_bytes: u64 = self.anderson_hist_bufs.iter().map(|b| b.size()).sum::<u64>()
+            + self
+                .anderson_params_bufs
+                .iter()
+                .map(|b| b.size())
+                .sum::<u64>();
+        bridge_bytes
+            + self.adj_bufs.b_dl.size()
+            + self.adj_bufs.b_v_out.size()
+            + self.assoc_history_carry_params_buf.size()
+            + self.fused_update_params_buf.size()
+            + self.fused_mix_buf.size()
+            + self.fused_weighted_h_buf.size()
+            + self.fused_gmix_buf.size()
+            + self.fused_hist_ctx_buf.size()
+            + self.fused_hist_delta_buf.size()
+            + self.fused_gscore_buf.size()
+            + self.fused_qgrad_buf.size()
+            + self._fpm_dm_buf.size()
+            + self._fpm_minner_buf.size()
+            + self._fpm_hunit_buf.size()
+            + self._fpm_gx_buf.size()
+            + self.staged_wq_t_buf.size()
+            + self.staged_wk_t_buf.size()
+            + self.staged_wv_t_buf.size()
+            + self.staged_wo_t_buf.size()
+            + self.tbptt_carry_buf.size()
+            + self.all_gradients_buf.size()
+            + self.assoc_bwd_debug_buf.size()
+            + anderson_bytes
+            + self.tps_timestamp_resolve_buf.as_ref().map(|b| b.size()).unwrap_or(0)
+            + self.tps_timestamp_readback_buf.as_ref().map(|b| b.size()).unwrap_or(0)
+    }
+
     fn transpose_square(src: &[f32], d: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; src.len()];
         for r in 0..d {

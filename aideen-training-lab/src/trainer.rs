@@ -2062,6 +2062,10 @@ impl Trainer {
         let mut audit_sync_ms = 0.0f64;
         let mut audit_renorm_ms = 0.0f64;
         let mut audit_renorm_calls = 0u32;
+        let mut audit_wait_syncs = 0u32;
+        let mut audit_readback_calls = 0u32;
+        let mut audit_host_to_gpu_bytes = 0u64;
+        let mut audit_gpu_copy_bytes = 0u64;
 
         // Sync CPU lm_head only when frozen/debug paths need it — not on every training step.
         #[cfg(feature = "wgpu")]
@@ -2089,6 +2093,9 @@ impl Trainer {
         if let (Some(gpu), Some(gpu_lm), Some(gpu_emb)) =
             (gpu_ctx, self.gpu_lm.as_mut(), self.gpu_emb.as_ref())
         {
+            let audit_gpu_deq_bytes = if audit_cost { gpu.estimated_buffer_bytes() } else { 0 };
+            let audit_gpu_lm_bytes = if audit_cost { gpu_lm.estimated_buffer_bytes() } else { 0 };
+            let audit_gpu_emb_bytes = if audit_cost { gpu_emb.estimated_buffer_bytes() } else { 0 };
             self.optimizer.tick();
             if num_tokens == 0 {
                 return 0.0;
@@ -2102,6 +2109,9 @@ impl Trainer {
                 // train_step path: match CPU semantics by feeding the pooled query vector.
                 let q_bytes = bytemuck::cast_slice(query.as_slice());
                 gpu.queue.write_buffer(&gpu.bridge.s_buf, 0, q_bytes);
+                if audit_cost {
+                    audit_host_to_gpu_bytes += q_bytes.len() as u64;
+                }
                 // Align DEQ init with CPU `reasoning.init(query)`: broadcast query to all slots.
                 // Without this, GPU starts from zeroed H_curr after reset and diverges in h* parity.
                 let d_r = self.config.d_r;
@@ -2115,6 +2125,9 @@ impl Trainer {
                     .write_buffer(&gpu.bridge.hcurr_buf, 0, bytemuck::cast_slice(&h_init));
                 gpu.queue
                     .write_buffer(&gpu.bridge.hnext_buf, 0, bytemuck::cast_slice(&h_init));
+                if audit_cost {
+                    audit_host_to_gpu_bytes += (2 * h_init.len() * std::mem::size_of::<f32>()) as u64;
+                }
             } else {
                 // train_sequence path: use token sequence embeddings.
                 let gather_t0 = std::time::Instant::now();
@@ -2137,6 +2150,13 @@ impl Trainer {
                 }
                 if audit_cost {
                     audit_gather_ms += gather_t0.elapsed().as_secs_f64() * 1e3;
+                    audit_host_to_gpu_bytes += (context.len() * std::mem::size_of::<u32>()) as u64;
+                    if emb_needs_upload {
+                        audit_host_to_gpu_bytes +=
+                            (self.tokenizer.vocab_size() * self.config.d_r * std::mem::size_of::<f32>()) as u64;
+                    }
+                    audit_gpu_copy_bytes +=
+                        (context.len() * self.config.d_r * std::mem::size_of::<f32>()) as u64;
                 }
             }
 
@@ -2182,14 +2202,23 @@ impl Trainer {
             if audit_cost && self.cfg_system_cost_wait {
                 // Audit-only: force GPU completion so forward_ms reflects execution, not enqueue.
                 gpu.device.poll(wgpu::Maintain::Wait);
+                audit_wait_syncs += 1;
             }
             if audit_cost {
                 audit_forward_ms += forward_t0.elapsed().as_secs_f64() * 1e3;
             }
             if debug_enable && debug_fpm {
                 let fw_mid = gpu.read_debug_buffer();
+                if audit_cost {
+                    audit_readback_calls += 1;
+                    audit_wait_syncs += 1;
+                }
                 strict_debug_snapshot = Some(fw_mid.clone());
                 let h_mid = gpu.read_hpooled();
+                if audit_cost {
+                    audit_readback_calls += 1;
+                    audit_wait_syncs += 1;
+                }
                 let h_mid_abs_mean = if h_mid.is_empty() {
                     0.0
                 } else {
@@ -2352,6 +2381,13 @@ impl Trainer {
                 .unwrap_or(0.0);
             if audit_cost {
                 audit_lm_ms += lm_t0.elapsed().as_secs_f64() * 1e3;
+                audit_host_to_gpu_bytes += (targets_u32.len() * std::mem::size_of::<u32>()) as u64;
+                audit_gpu_copy_bytes +=
+                    (2 * num_tokens * self.config.d_r * std::mem::size_of::<f32>()) as u64;
+                if read_loss_now {
+                    audit_readback_calls += 1;
+                    audit_wait_syncs += 1;
+                }
             }
             if self.eval_mode {
                 self.last_gpu_loss = current_loss_sync;
@@ -2462,6 +2498,8 @@ impl Trainer {
                 }
                 if audit_cost {
                     audit_picard_ms += picard_t0.elapsed().as_secs_f64() * 1e3;
+                    audit_gpu_copy_bytes +=
+                        (2 * num_tokens * self.config.d_r * std::mem::size_of::<f32>()) as u64;
                 }
                 let grad_accum = self.cfg_grad_accum;
                 // Cross-step gradient accumulation:
@@ -2545,6 +2583,9 @@ impl Trainer {
                 );
                 if audit_cost {
                     audit_embed_ms += embed_t0.elapsed().as_secs_f64() * 1e3;
+                    audit_host_to_gpu_bytes += (context.len() * std::mem::size_of::<u32>()) as u64;
+                    audit_gpu_copy_bytes +=
+                        (num_tokens * self.config.d_r * std::mem::size_of::<f32>()) as u64;
                 }
                 self.gpu_emb_weights_uploaded = true;
             }
@@ -2571,6 +2612,10 @@ impl Trainer {
             if !metrics_refreshed && (control_due || debug_due) {
                 let sync_t0 = std::time::Instant::now();
                 let fw_now = gpu.read_debug_buffer();
+                if audit_cost {
+                    audit_readback_calls += 1;
+                    audit_wait_syncs += 1;
+                }
                 if Self::valid_debug_snapshot(&fw_now) {
                     self.cached_debug_buf = fw_now;
                     self.cached_debug_gen = self.cached_debug_gen.wrapping_add(1);
@@ -2580,6 +2625,10 @@ impl Trainer {
                     // final 901 commit marker. Only promote completed snapshots into the
                     // control cache; otherwise the controller reacts to in-flight data.
                     let fw_retry = gpu.read_debug_buffer();
+                    if audit_cost {
+                        audit_readback_calls += 1;
+                        audit_wait_syncs += 1;
+                    }
                     if Self::valid_debug_snapshot(&fw_retry) {
                         self.cached_debug_buf = fw_retry;
                         self.cached_debug_gen = self.cached_debug_gen.wrapping_add(1);
@@ -3114,6 +3163,21 @@ impl Trainer {
                         + audit_embed_ms
                         + audit_sync_ms
                         + audit_renorm_ms,
+                );
+                eprintln!(
+                    "[HW-AUDIT] step={} gpu_buf_est={:.3}GiB deq={:.3}GiB lm={:.3}GiB emb={:.3}GiB host_to_gpu={:.3}MiB gpu_copy={:.3}MiB wait_syncs={} readbacks={} tokens={} batch={} seq={}",
+                    self.optimizer.step_count(),
+                    Self::gib(audit_gpu_deq_bytes as f64 + audit_gpu_lm_bytes as f64 + audit_gpu_emb_bytes as f64),
+                    Self::gib(audit_gpu_deq_bytes as f64),
+                    Self::gib(audit_gpu_lm_bytes as f64),
+                    Self::gib(audit_gpu_emb_bytes as f64),
+                    audit_host_to_gpu_bytes as f64 / (1024.0 * 1024.0),
+                    audit_gpu_copy_bytes as f64 / (1024.0 * 1024.0),
+                    audit_wait_syncs,
+                    audit_readback_calls,
+                    num_tokens,
+                    fwd_batch_size,
+                    per_seq_len,
                 );
                 let (qkv_bytes, wo_bytes, win_bytes, aux_lower_bound) = audit_forward_bytes;
                 let dense_lower_bound = qkv_bytes + wo_bytes + win_bytes + aux_lower_bound;

@@ -44,6 +44,20 @@ impl GpuEmbeddingTrainer {
         &self.emb_buf
     }
 
+    pub fn estimated_buffer_bytes(&self) -> u64 {
+        self.params_buf.size()
+            + self.token_ids_buf.size()
+            + self.emb_buf.size()
+            + self.seq_buf.size()
+            + self.query_buf.size()
+            + self.dl_dh_buf.size()
+            + self.unique_token_ids_buf.size()
+            + self.unique_offsets_buf.size()
+            + self.unique_positions_buf.size()
+            + self.m_buf.size()
+            + self.v_buf.size()
+    }
+
     fn build_unique_token_csr(tokens: &[u32], vocab_size: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         use std::collections::BTreeMap;
 

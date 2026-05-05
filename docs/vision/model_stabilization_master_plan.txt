@@ -1095,3 +1095,31 @@ Classification:
 - The banks are not merely touched by tiny noise; almost all banks receive moderate durable mass around 0.2-0.25. This confirms weak-to-moderate over-admission.
 Next action:
 - Implement budgeted promotion / candidate selection rather than fixed threshold tuning. Desired invariant for federated training: each document/node contributes bounded high-evidence durable writes, not all local transitions.
+
+Hardware utilization branch - 2026-05-03
+----------------------------------------
+Branch: codex/hardware-utilization-audit
+
+Change gate:
+1. Target failure mode: current training may be inefficient on existing CPU/GPU/RAM because it still executes AIDEEN's memory path as dense window traffic instead of active/selective memory.
+2. Structural rationale: add measurements to the current model/runtime before optimizing hardware usage, so RAM/VRAM/sync/copy/forward cost decisions are evidence-based.
+3. Anti-patch check: diagnostic-only under AIDEEN_SYSTEM_COST_AUDIT=1; no equations, memory policy, routing, backward, or optimizer behavior changed.
+4. Validation plan: cargo check; run short profiles for ctx/batch variants; compare SYSTEM-COST, HW-AUDIT, FORWARD-BW, and TPS.
+
+Changes:
+- Added estimated GPU buffer byte accounting to GpuDeqBackend, GpuEmbeddingTrainer, and GpuLmHeadTrainer.
+- Extended SYSTEM_COST audit with HW-AUDIT line: GPU buffer estimate, host_to_gpu bytes, GPU copy bytes, wait syncs, readbacks, tokens/batch/seq.
+- Added HOST-MEM loader diagnostic for corpus text, token bin, and active token window.
+- Added docs/vision/hardware_utilization_audit.md with commands and initial findings.
+
+Validation:
+- cargo check -p aideen-training --features wgpu --bin train: passed.
+- ctx128/batch1, ctx512/batch1, ctx512/batch2 short runs completed; logs under logs/hardware/.
+
+Initial diagnosis:
+- Forward DEQ/FPM/Assoc dominates runtime.
+- GPU resident buffers are ~4.8-5.2 GiB in these profiles.
+- Active host token window is tiny; RAM pressure is not the active-window bottleneck in the measured corridor.
+- ctx512 improves TPS over ctx128, and batch2 improves TPS over batch1, but forward remains the primary bottleneck.
+
+Classification: diagnostics/default useful while hardware profiling is active. No model behavior change.

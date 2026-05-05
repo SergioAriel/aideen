@@ -62,6 +62,28 @@ pub struct GpuLmHeadTrainer {
 impl GpuLmHeadTrainer {
     pub const IGNORE_TARGET: u32 = u32::MAX;
 
+    pub fn estimated_buffer_bytes(&self) -> u64 {
+        self.h_buf.size()
+            + self.w_buf.size()
+            + self.b_buf.size()
+            + self.emb_ref_buf.size()
+            + self.dl_dh_buf.size()
+            + self.dl_dh_temp_buf.size()
+            + self.loss_buf.size()
+            + self.rms_buf.size()
+            + self.g_buf.size()
+            + self.moments_w_buf.size()
+            + self.moments_b_buf.size()
+            + self.moments_g_buf.size()
+            + self.params_buf.size()
+            + self.target_indices_buf.size()
+            + self.sampled_indices_buf.size()
+            + self.s_h_rms_buf.size()
+            + self.dl_staging_buf.size()
+            + self.loss_staging_buf.size()
+            + self.lm_scratch_buf.size()
+    }
+
     fn active_target_count(&self, targets: &[u32]) -> u32 {
         targets
             .iter()
