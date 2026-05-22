@@ -6,6 +6,8 @@ fn main() {
     let block_len = env_usize("AIDEEN_BLOCK_DEQ_K", 8);
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 4);
     let use_memory = env_bool("AIDEEN_BLOCK_DEQ_MEMORY", false);
+    let train_decoder = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DECODER", true);
+    let decoder_lr = env_f32("AIDEEN_BLOCK_DEQ_DECODER_LR", 0.25);
 
     let mut config = ArchitectureConfig {
         d_r: env_usize("AIDEEN_BLOCK_DEQ_D", 32),
@@ -23,14 +25,27 @@ fn main() {
     let mut total_tokens = 0usize;
 
     println!(
-        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={}",
-        batch, block_len, config.d_r, config.vocab_size, steps, use_memory
+        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={} train_decoder={} decoder_lr={}",
+        batch,
+        block_len,
+        config.d_r,
+        config.vocab_size,
+        steps,
+        use_memory,
+        train_decoder,
+        decoder_lr
     );
 
     for step in 0..steps {
         let tokens = make_tokens(batch, block_len, step, config.vocab_size);
         let out = model.forward_block(&tokens, batch, block_len, &h_curr, use_memory);
-        let loss = block_next_token_loss(&out.logits, &tokens, config.vocab_size);
+        let targets = make_next_token_targets(&tokens, config.vocab_size);
+        let loss = block_loss_for_targets(&out.logits, &targets);
+        let train_loss = if train_decoder {
+            Some(model.train_decoder_on_block(&out.z_star, &targets, decoder_lr))
+        } else {
+            None
+        };
         total_loss += loss * (batch * block_len) as f32;
         total_tokens += batch * block_len;
         h_curr = out.h_curr;
@@ -38,16 +53,33 @@ fn main() {
             model.fpm.consolidate_from_fast(&model.fast_memory);
         }
         let delta_h = h_rms(&h_curr);
-        println!(
-            "step={} loss={:.4} deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
-            step,
-            loss,
-            out.deq_iterations,
-            out.deq_residual,
-            out.fast_gate_mean,
-            out.fpm_gate_mean,
-            delta_h
-        );
+        if let Some(train_loss) = train_loss {
+            let post_logits = model.decoder.forward(&out.z_star);
+            let post_loss = block_loss_for_targets(&post_logits, &targets);
+            println!(
+                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
+                step,
+                loss,
+                train_loss,
+                post_loss,
+                out.deq_iterations,
+                out.deq_residual,
+                out.fast_gate_mean,
+                out.fpm_gate_mean,
+                delta_h
+            );
+        } else {
+            println!(
+                "step={} loss={:.4} deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
+                step,
+                loss,
+                out.deq_iterations,
+                out.deq_residual,
+                out.fast_gate_mean,
+                out.fpm_gate_mean,
+                delta_h
+            );
+        }
     }
 
     println!(
@@ -67,16 +99,23 @@ fn make_tokens(batch: usize, block_len: usize, step: usize, vocab: usize) -> Vec
     out
 }
 
-fn block_next_token_loss(
+fn make_next_token_targets(tokens: &[u32], vocab: usize) -> Vec<u32> {
+    tokens
+        .iter()
+        .map(|tok| ((*tok as usize + 1) % vocab.max(1)) as u32)
+        .collect()
+}
+
+fn block_loss_for_targets(
     logits: &aideen_backbone::block_deq_model::Tensor3,
-    tokens: &[u32],
-    vocab: usize,
+    targets: &[u32],
 ) -> f32 {
+    assert_eq!(targets.len(), logits.b * logits.k);
     let mut loss = 0.0;
     let mut n = 0usize;
     for b in 0..logits.b {
         for k in 0..logits.k {
-            let target = ((tokens[b * logits.k + k] as usize + 1) % vocab.max(1)) as u32;
+            let target = targets[b * logits.k + k];
             loss += cross_entropy_at(logits, b, k, target as usize);
             n += 1;
         }

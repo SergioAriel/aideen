@@ -424,22 +424,98 @@ impl RecurrentStateUpdate {
 #[derive(Clone, Debug)]
 pub struct Decoder {
     vocab_size: usize,
+    d_model: usize,
+    weight: Vec<f32>,
+    bias: Vec<f32>,
 }
 
 impl Decoder {
-    pub fn new(vocab_size: usize) -> Self {
-        Self { vocab_size }
+    pub fn new(vocab_size: usize, d_model: usize) -> Self {
+        let mut weight = vec![0.0; vocab_size * d_model];
+        for v in 0..vocab_size {
+            for di in 0..d_model {
+                weight[v * d_model + di] =
+                    (((v + 1) * (di + 5)) as f32 * 0.011).cos() / (d_model as f32).sqrt();
+            }
+        }
+        Self {
+            vocab_size,
+            d_model,
+            weight,
+            bias: vec![0.0; vocab_size],
+        }
     }
 
     pub fn forward(&self, z_star: &Tensor3) -> Tensor3 {
+        assert_eq!(z_star.d, self.d_model);
         Tensor3::from_fn(z_star.b, z_star.k, self.vocab_size, |bi, ti, v| {
-            let mut acc = 0.0;
+            let mut acc = self.bias[v];
             for di in 0..z_star.d {
-                let w = (((v + 1) * (di + 5)) as f32 * 0.011).cos();
-                acc += z_star.get(bi, ti, di) * w;
+                acc += z_star.get(bi, ti, di) * self.weight[v * self.d_model + di];
             }
-            acc / (z_star.d as f32).sqrt()
+            acc
         })
+    }
+
+    pub fn train_cross_entropy(&mut self, z_star: &Tensor3, targets: &[u32], lr: f32) -> f32 {
+        assert_eq!(z_star.d, self.d_model);
+        assert_eq!(targets.len(), z_star.b * z_star.k);
+        if self.vocab_size == 0 {
+            return 0.0;
+        }
+
+        let mut grad_w = vec![0.0; self.weight.len()];
+        let mut grad_b = vec![0.0; self.bias.len()];
+        let mut loss = 0.0;
+        let n = (z_star.b * z_star.k).max(1) as f32;
+        let mut logits = vec![0.0; self.vocab_size];
+        let mut probs = vec![0.0; self.vocab_size];
+
+        for bi in 0..z_star.b {
+            for ti in 0..z_star.k {
+                let target = targets[bi * z_star.k + ti] as usize % self.vocab_size;
+                let mut max_logit = f32::NEG_INFINITY;
+                for v in 0..self.vocab_size {
+                    let mut acc = self.bias[v];
+                    for di in 0..self.d_model {
+                        acc += z_star.get(bi, ti, di) * self.weight[v * self.d_model + di];
+                    }
+                    logits[v] = acc;
+                    max_logit = max_logit.max(acc);
+                }
+
+                let mut denom = 0.0;
+                for v in 0..self.vocab_size {
+                    let p = (logits[v] - max_logit).exp();
+                    probs[v] = p;
+                    denom += p;
+                }
+                let inv_denom = 1.0 / denom.max(1.0e-8);
+                loss += -((probs[target] * inv_denom).max(1.0e-8)).ln();
+
+                for v in 0..self.vocab_size {
+                    let mut grad = probs[v] * inv_denom;
+                    if v == target {
+                        grad -= 1.0;
+                    }
+                    grad /= n;
+                    grad_b[v] += grad;
+                    for di in 0..self.d_model {
+                        grad_w[v * self.d_model + di] += grad * z_star.get(bi, ti, di);
+                    }
+                }
+            }
+        }
+
+        let clip = 1.0;
+        for (w, g) in self.weight.iter_mut().zip(grad_w.iter()) {
+            *w -= lr * g.clamp(-clip, clip);
+        }
+        for (b, g) in self.bias.iter_mut().zip(grad_b.iter()) {
+            *b -= lr * g.clamp(-clip, clip);
+        }
+
+        loss / n
     }
 }
 
@@ -463,7 +539,7 @@ impl BlockDeqModel {
             fusion: MemoryFusion::new(),
             deq: BlockDeq::new(config.d_r, config.max_deq_iters, config.deq_epsilon),
             state_update: RecurrentStateUpdate,
-            decoder: Decoder::new(config.vocab_size),
+            decoder: Decoder::new(config.vocab_size, config.d_r),
         }
     }
 
@@ -498,6 +574,10 @@ impl BlockDeqModel {
             fast_gate_mean: self.fusion.last_fast_gate_mean,
             fpm_gate_mean: self.fusion.last_fpm_gate_mean,
         }
+    }
+
+    pub fn train_decoder_on_block(&mut self, z_star: &Tensor3, targets: &[u32], lr: f32) -> f32 {
+        self.decoder.train_cross_entropy(z_star, targets, lr)
     }
 }
 
@@ -625,5 +705,19 @@ mod tests {
 
         assert_eq!(summary.get(0, 0), z.get(0, 3, 0));
         assert_ne!(h_curr.get(0, 0), 0.0);
+    }
+
+    #[test]
+    fn decoder_cross_entropy_training_reduces_loss() {
+        let mut decoder = Decoder::new(4, 3);
+        let z = Tensor3::from_fn(1, 4, 3, |_, k, d| if k % 3 == d { 1.0 } else { 0.0 });
+        let targets = [0, 1, 2, 3];
+        let before = decoder.train_cross_entropy(&z, &targets, 0.0);
+        for _ in 0..80 {
+            decoder.train_cross_entropy(&z, &targets, 0.5);
+        }
+        let after = decoder.train_cross_entropy(&z, &targets, 0.0);
+
+        assert!(after < before, "before={before} after={after}");
     }
 }

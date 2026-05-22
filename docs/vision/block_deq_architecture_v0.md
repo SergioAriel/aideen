@@ -47,10 +47,19 @@ Training probe:
 The probe processes full blocks `[B, K]`, emits logits `[B, K, vocab]`, updates `h_curr` once per block, and logs:
 
 - block next-token loss
+- post-update decoder loss when `AIDEEN_BLOCK_DEQ_TRAIN_DECODER=1`
 - DEQ iterations
 - DEQ residual
 - fast/FPM gate means
 - `h_curr` RMS
+
+The decoder is now an explicit trainable parameter surface:
+
+- `Decoder.weight`: `[vocab, D]`
+- `Decoder.bias`: `[vocab]`
+- gradient: block cross-entropy over every `[B, K]` target
+
+This is the first validated backward path for the block architecture. It does not yet claim full implicit DEQ/backbone training; that remains a separate migration step.
 
 ## Anti-Requirement
 
@@ -70,8 +79,7 @@ The old GPU shader path is still present because it owns current training/backwa
 
 Next migration steps:
 
-1. Add a real trainable parameter container for `BlockDeqModel`.
-2. Replace deterministic placeholder projections with learned weights.
-3. Implement block-level backward/loss for `[B, K, vocab]`.
-4. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
-5. Retire token-serial DEQ as default once block path trains.
+1. Add trainable parameter containers for embedding, fusion, state update, and DEQ transition.
+2. Implement block-level backward through those components, then implicit/adjoint DEQ gradients.
+3. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
+4. Retire token-serial DEQ as default once block path trains with parity.
