@@ -11,6 +11,7 @@
 
 pub mod agent;
 pub mod artifacts;
+pub mod assoc_transition_memory;
 pub mod block_backend;
 pub mod capabilities;
 pub mod compute;

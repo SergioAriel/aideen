@@ -1,3 +1,4 @@
+use crate::assoc_memory_config::AssocMemoryShaderConfig;
 use bytemuck::{Pod, Zeroable};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -176,171 +177,9 @@ impl RustDeqBridge {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map(|v| v.clamp(8, 32))
             .unwrap_or(32);
-        let assoc_banks = std::env::var("AIDEEN_ASSOC_BANKS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|v| v.clamp(1, 32))
-            .unwrap_or(1);
-        let assoc_transition_gate = std::env::var("AIDEEN_ASSOC_TRANSITION_GATE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_slot_anchor = std::env::var("AIDEEN_ASSOC_SLOT_ANCHOR")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_reuse_match = std::env::var("AIDEEN_ASSOC_REUSE_MATCH")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_slot_stripe = std::env::var("AIDEEN_ASSOC_SLOT_STRIPE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_slot_owner = std::env::var("AIDEEN_ASSOC_SLOT_OWNER")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_hash_lane = std::env::var("AIDEEN_ASSOC_HASH_LANE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_hash_replica = std::env::var("AIDEEN_ASSOC_HASH_REPLICA")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_read_slot_prior = std::env::var("AIDEEN_ASSOC_READ_SLOT_PRIOR")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(true);
-        let assoc_tie_qk = std::env::var("AIDEEN_ASSOC_TIE_QK")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_conf_read = std::env::var("AIDEEN_ASSOC_CONF_READ")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_hard_read = std::env::var("AIDEEN_ASSOC_HARD_READ")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(true);
-        let assoc_linear_write = std::env::var("AIDEEN_ASSOC_LINEAR_WRITE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(true);
-        let assoc_to_fpm_scale = std::env::var("AIDEEN_ASSOC_TO_FPM_SCALE")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.02)
-            .clamp(0.0, 1.0);
-        let assoc_protect_occupied = std::env::var("AIDEEN_ASSOC_PROTECT_OCCUPIED")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(true);
-        let assoc_suppress_value_source = std::env::var("AIDEEN_ASSOC_SUPPRESS_VALUE_SOURCE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(true);
-        let assoc_salience_replace = std::env::var("AIDEEN_ASSOC_SALIENCE_REPLACE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_post_hstar = std::env::var("AIDEEN_ASSOC_POST_HSTAR")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_read_enabled = std::env::var("AIDEEN_ASSOC_READ")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(true);
-        let assoc_event_gate = std::env::var("AIDEEN_ASSOC_EVENT_GATE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_oracle_write_positions = std::env::var("AIDEEN_ASSOC_ORACLE_WRITE_POS")
-            .or_else(|_| std::env::var("AIDEEN_ASSOC_ORACLE_WRITE_POSITIONS"))
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_oracle_force_write = std::env::var("AIDEEN_ASSOC_ORACLE_FORCE_WRITE")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_oracle_prefix_pairs = std::env::var("AIDEEN_ASSOC_ORACLE_PREFIX_PAIRS")
-            .or_else(|_| std::env::var("AR_PAIRS_PER_SEQ"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(32);
+        let assoc_cfg = AssocMemoryShaderConfig::from_env();
+        let assoc_banks = assoc_cfg.banks;
         let segment_memory_token = std::env::var("AIDEEN_SEGMENT_MEMORY_TOKEN")
-            .ok()
-            .map(|v| {
-                let vl = v.trim().to_ascii_lowercase();
-                vl == "1" || vl == "true" || vl == "yes"
-            })
-            .unwrap_or(false);
-        let assoc_persistent = std::env::var("AIDEEN_ASSOC_PERSISTENT")
             .ok()
             .map(|v| {
                 let vl = v.trim().to_ascii_lowercase();
@@ -701,138 +540,16 @@ impl RustDeqBridge {
             if fpm_enabled { 1.0 } else { 0.0 },
         );
         slot_coord_constants.insert("FPM_MEM_ITERS".to_string(), fpm_mem_iters as f64);
-        slot_coord_constants.insert("ASSOC_RANK".to_string(), 32.0);
-        slot_coord_constants.insert("ASSOC_BANKS".to_string(), assoc_banks as f64);
-        let assoc_read_beta = std::env::var("AIDEEN_ASSOC_READ_BETA")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.05, 16.0);
-        let assoc_write_min_mass = std::env::var("AIDEEN_ASSOC_WRITE_MIN_MASS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-        let assoc_rel_value_mix = std::env::var("AIDEEN_ASSOC_REL_VALUE_MIX")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        let assoc_write_budget = std::env::var("AIDEEN_ASSOC_WRITE_BUDGET")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 32.0);
-        slot_coord_constants.insert("ASSOC_READ_BETA".to_string(), assoc_read_beta);
-        slot_coord_constants.insert("ASSOC_WRITE_MIN_MASS".to_string(), assoc_write_min_mass);
-        slot_coord_constants.insert("ASSOC_REL_VALUE_MIX".to_string(), assoc_rel_value_mix);
-        slot_coord_constants.insert("ASSOC_WRITE_BUDGET".to_string(), assoc_write_budget);
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_TRANSITION_GATE".to_string(),
-            if assoc_transition_gate { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_SLOT_ANCHOR".to_string(),
-            if assoc_slot_anchor { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_REUSE_MATCH".to_string(),
-            if assoc_reuse_match { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_SLOT_STRIPE".to_string(),
-            if assoc_slot_stripe { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_SLOT_OWNER".to_string(),
-            if assoc_slot_owner { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_HASH_LANE".to_string(),
-            if assoc_hash_lane { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_HASH_REPLICA".to_string(),
-            if assoc_hash_replica { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_READ_SLOT_PRIOR".to_string(),
-            if assoc_read_slot_prior { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_TIE_QK".to_string(),
-            if assoc_tie_qk { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_CONF_READ".to_string(),
-            if assoc_conf_read { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_HARD_READ".to_string(),
-            if assoc_hard_read { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_LINEAR_WRITE".to_string(),
-            if assoc_linear_write { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert("ASSOC_TO_FPM_SCALE".to_string(), assoc_to_fpm_scale);
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_PROTECT_OCCUPIED".to_string(),
-            if assoc_protect_occupied { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_SUPPRESS_VALUE_SOURCE".to_string(),
-            if assoc_suppress_value_source {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_SALIENCE_REPLACE".to_string(),
-            if assoc_salience_replace { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_POST_HSTAR".to_string(),
-            if assoc_post_hstar { 1.0 } else { 0.0 },
-        );
+        assoc_cfg.insert_slot_coord_constants(&mut slot_coord_constants);
         slot_coord_constants.insert(
             "ENABLE_SEGMENT_MEMORY_TOKEN".to_string(),
             if segment_memory_token { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_PERSISTENT".to_string(),
-            if assoc_persistent { 1.0 } else { 0.0 },
         );
         slot_coord_constants.insert(
             "ENABLE_SLOT_OWNER_PREPASS".to_string(),
             if slot_owner_prepass_enabled { 1.0 } else { 0.0 },
         );
         slot_coord_constants.insert("SLOT_OWNER_MIN_GATE".to_string(), slot_owner_min_gate);
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_READ".to_string(),
-            if assoc_read_enabled { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_EVENT_GATE".to_string(),
-            if assoc_event_gate { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_ORACLE_WRITE_POSITIONS".to_string(),
-            if assoc_oracle_write_positions {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        slot_coord_constants.insert(
-            "ENABLE_ASSOC_ORACLE_FORCE_WRITE".to_string(),
-            if assoc_oracle_force_write { 1.0 } else { 0.0 },
-        );
-        slot_coord_constants.insert(
-            "ASSOC_ORACLE_PREFIX_PAIRS".to_string(),
-            assoc_oracle_prefix_pairs as f64,
-        );
         let mut owner_prepass_constants = std::collections::HashMap::new();
         owner_prepass_constants.insert(
             "ENABLE_SLOT_OWNER_PREPASS".to_string(),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 Sergio Ariel Solis and Juan Patricio Marchetto
 
+pub mod assoc_memory_config;
 pub mod async_bridge;
 pub mod deq_bridge;
 pub mod fixed_point_memory;

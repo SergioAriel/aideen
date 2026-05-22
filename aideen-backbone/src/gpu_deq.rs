@@ -1,4 +1,5 @@
 use crate::deq_mode::DeqRuntimeConfig;
+use aideen_block::assoc_memory_config::AssocMemoryShaderConfig;
 use aideen_block::deq_bridge::{
     aw_alog_byte_off, aw_hist_byte_off, aw_nscale_byte_off, aw_total_bytes, aw_win_byte_off,
     aw_wk_byte_off, aw_wo_byte_off, aw_wout_byte_off, aw_wv_byte_off, aw_wx_byte_off,
@@ -1370,11 +1371,8 @@ impl GpuDeqBackend {
                 ],
             });
         let bg1_layout = &solve_pool_bg1_layout;
-        let assoc_banks = std::env::var("AIDEEN_ASSOC_BANKS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|v| v.clamp(1, 32))
-            .unwrap_or(1);
+        let assoc_cfg = AssocMemoryShaderConfig::from_env();
+        let assoc_banks = assoc_cfg.banks;
         let env_bool = |name: &str, default: bool| {
             std::env::var(name)
                 .ok()
@@ -1395,149 +1393,17 @@ impl GpuDeqBackend {
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        let assoc_persistent_enabled = std::env::var("AIDEEN_ASSOC_PERSISTENT")
-            .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let assoc_persistent_enabled = assoc_cfg.persistent;
         let segment_memory_beta = std::env::var("AIDEEN_SEGMENT_MEMORY_BETA")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(0.5)
             .clamp(0.05, 1.0);
-        let assoc_transition_gate = env_bool("AIDEEN_ASSOC_TRANSITION_GATE", false);
-        let assoc_slot_anchor = env_bool("AIDEEN_ASSOC_SLOT_ANCHOR", false);
-        let assoc_reuse_match = env_bool("AIDEEN_ASSOC_REUSE_MATCH", false);
-        let assoc_slot_stripe = env_bool("AIDEEN_ASSOC_SLOT_STRIPE", false);
-        let assoc_slot_owner = env_bool("AIDEEN_ASSOC_SLOT_OWNER", false);
-        let assoc_hash_lane = env_bool("AIDEEN_ASSOC_HASH_LANE", false);
-        let assoc_hash_replica = env_bool("AIDEEN_ASSOC_HASH_REPLICA", false);
-        let assoc_tie_qk = env_bool("AIDEEN_ASSOC_TIE_QK", false);
-        let assoc_conf_read = env_bool("AIDEEN_ASSOC_CONF_READ", false);
-        let assoc_hard_read = env_bool("AIDEEN_ASSOC_HARD_READ", true);
-        let assoc_read_enabled = env_bool("AIDEEN_ASSOC_READ", true);
-        let assoc_event_gate = env_bool("AIDEEN_ASSOC_EVENT_GATE", false);
-        let assoc_protect_occupied = env_bool("AIDEEN_ASSOC_PROTECT_OCCUPIED", true);
-        let assoc_suppress_value_source = env_bool("AIDEEN_ASSOC_SUPPRESS_VALUE_SOURCE", true);
-        let assoc_salience_replace = env_bool("AIDEEN_ASSOC_SALIENCE_REPLACE", false);
-        let assoc_oracle_write_positions = env_bool("AIDEEN_ASSOC_ORACLE_WRITE_POS", false)
-            || env_bool("AIDEEN_ASSOC_ORACLE_WRITE_POSITIONS", false);
-        let assoc_oracle_force_write = env_bool("AIDEEN_ASSOC_ORACLE_FORCE_WRITE", false);
-        let assoc_oracle_prefix_pairs = std::env::var("AIDEEN_ASSOC_ORACLE_PREFIX_PAIRS")
-            .or_else(|_| std::env::var("AR_PAIRS_PER_SEQ"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(32);
-        let assoc_read_beta = std::env::var("AIDEEN_ASSOC_READ_BETA")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.05, 16.0);
-        let assoc_write_min_mass = std::env::var("AIDEEN_ASSOC_WRITE_MIN_MASS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-        let assoc_rel_value_mix = std::env::var("AIDEEN_ASSOC_REL_VALUE_MIX")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        let assoc_write_budget = std::env::var("AIDEEN_ASSOC_WRITE_BUDGET")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 32.0);
         let mut shader_constants = std::collections::HashMap::new();
-        shader_constants.insert("ASSOC_BANKS".to_string(), assoc_banks as f64);
-        shader_constants.insert("ASSOC_RANK".to_string(), 32.0);
-        shader_constants.insert("ASSOC_READ_BETA".to_string(), assoc_read_beta);
-        shader_constants.insert("ASSOC_WRITE_MIN_MASS".to_string(), assoc_write_min_mass);
-        shader_constants.insert("ASSOC_REL_VALUE_MIX".to_string(), assoc_rel_value_mix);
-        shader_constants.insert("ASSOC_WRITE_BUDGET".to_string(), assoc_write_budget);
+        assoc_cfg.insert_update_constants(&mut shader_constants);
         shader_constants.insert(
             "SEGMENT_MEMORY_BETA".to_string(),
             segment_memory_beta as f64,
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_TRANSITION_GATE".to_string(),
-            if assoc_transition_gate { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_SLOT_ANCHOR".to_string(),
-            if assoc_slot_anchor { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_REUSE_MATCH".to_string(),
-            if assoc_reuse_match { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_SLOT_STRIPE".to_string(),
-            if assoc_slot_stripe { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_SLOT_OWNER".to_string(),
-            if assoc_slot_owner { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_HASH_LANE".to_string(),
-            if assoc_hash_lane { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_HASH_REPLICA".to_string(),
-            if assoc_hash_replica { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_TIE_QK".to_string(),
-            if assoc_tie_qk { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_CONF_READ".to_string(),
-            if assoc_conf_read { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_HARD_READ".to_string(),
-            if assoc_hard_read { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_READ".to_string(),
-            if assoc_read_enabled { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_EVENT_GATE".to_string(),
-            if assoc_event_gate { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_PROTECT_OCCUPIED".to_string(),
-            if assoc_protect_occupied { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_SUPPRESS_VALUE_SOURCE".to_string(),
-            if assoc_suppress_value_source {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_SALIENCE_REPLACE".to_string(),
-            if assoc_salience_replace { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_ORACLE_WRITE_POSITIONS".to_string(),
-            if assoc_oracle_write_positions {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        shader_constants.insert(
-            "ENABLE_ASSOC_ORACLE_FORCE_WRITE".to_string(),
-            if assoc_oracle_force_write { 1.0 } else { 0.0 },
-        );
-        shader_constants.insert(
-            "ASSOC_ORACLE_PREFIX_PAIRS".to_string(),
-            assoc_oracle_prefix_pairs as f64,
         );
         let pipeline_options = wgpu::PipelineCompilationOptions {
             constants: &shader_constants,
@@ -1706,11 +1572,7 @@ impl GpuDeqBackend {
             .unwrap_or(false);
         let assoc_value_write_bwd = env_bool("AIDEEN_ASSOC_VALUE_WRITE_BWD", false);
         let mut fpm_retain_bwd_constants = std::collections::HashMap::new();
-        fpm_retain_bwd_constants.insert("ASSOC_BANKS".to_string(), assoc_banks as f64);
-        fpm_retain_bwd_constants.insert("ASSOC_READ_BETA".to_string(), assoc_read_beta);
-        fpm_retain_bwd_constants.insert("ASSOC_WRITE_MIN_MASS".to_string(), assoc_write_min_mass);
-        fpm_retain_bwd_constants.insert("ASSOC_REL_VALUE_MIX".to_string(), assoc_rel_value_mix);
-        fpm_retain_bwd_constants.insert("ASSOC_WRITE_BUDGET".to_string(), assoc_write_budget);
+        assoc_cfg.insert_retain_backward_constants(&mut fpm_retain_bwd_constants);
         fpm_retain_bwd_constants
             .insert("FPM_DIRECT_WRITE_SCALE".to_string(), fpm_direct_write_scale);
         fpm_retain_bwd_constants.insert(
@@ -1724,66 +1586,6 @@ impl GpuDeqBackend {
         fpm_retain_bwd_constants.insert(
             "ENABLE_FPM_WRITE_BWD".to_string(),
             if fpm_write_bwd { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_TRANSITION_GATE".to_string(),
-            if assoc_transition_gate { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_SLOT_ANCHOR".to_string(),
-            if assoc_slot_anchor { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_REUSE_MATCH".to_string(),
-            if assoc_reuse_match { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_SLOT_STRIPE".to_string(),
-            if assoc_slot_stripe { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_SLOT_OWNER".to_string(),
-            if assoc_slot_owner { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_HASH_LANE".to_string(),
-            if assoc_hash_lane { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_HASH_REPLICA".to_string(),
-            if assoc_hash_replica { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_TIE_QK".to_string(),
-            if assoc_tie_qk { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_CONF_READ".to_string(),
-            if assoc_conf_read { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_READ".to_string(),
-            if assoc_read_enabled { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_EVENT_GATE".to_string(),
-            if assoc_event_gate { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_ORACLE_WRITE_POSITIONS".to_string(),
-            if assoc_oracle_write_positions {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ENABLE_ASSOC_ORACLE_FORCE_WRITE".to_string(),
-            if assoc_oracle_force_write { 1.0 } else { 0.0 },
-        );
-        fpm_retain_bwd_constants.insert(
-            "ASSOC_ORACLE_PREFIX_PAIRS".to_string(),
-            assoc_oracle_prefix_pairs as f64,
         );
         fpm_retain_bwd_constants.insert("ASSOC_EVENT_L1".to_string(), assoc_event_l1);
         let fpm_retain_bwd_pipeline =
