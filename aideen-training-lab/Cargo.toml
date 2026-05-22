@@ -31,6 +31,10 @@ path = "src/bin/assoc_recall.rs"
 name = "chat"
 path = "src/bin/chat.rs"
 
+[[bin]]
+name = "block_deq_probe"
+path = "src/bin/block_deq_probe.rs"
+
 [dependencies]
 aideen-core    = { path = "../aideen-core" }
 aideen-backbone = { path = "../aideen-backbone", features = ["lab"] }

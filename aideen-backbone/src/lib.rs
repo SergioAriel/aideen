@@ -7,6 +7,7 @@
 //! ML framework-agnostic (No Candle, No PyTorch) for P2P streaming.
 
 pub mod architecture;
+pub mod block_deq_model;
 pub mod deq_mode;
 pub mod ffn_reasoning;
 pub mod fixed_point_memory_decoder;
