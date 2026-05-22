@@ -59,6 +59,27 @@ The decoder is now an explicit trainable parameter surface:
 - `Decoder.bias`: `[vocab]`
 - gradient: block cross-entropy over every `[B, K]` target
 
+The embedding table is also trainable through a block-level straight-through
+latent gradient from the decoder. This gives the experimental path a real
+token-representation learning surface while the full implicit DEQ adjoint is
+still pending.
+
+Memory reading and writing are separated:
+
+- `use_memory`: controls whether fast/FPM retrieval conditions the DEQ.
+- `write_memory`: controls whether the solved block writes transition traces.
+
+The probe can measure memory utility by comparing the same block with and
+without memory:
+
+```text
+memory_utility = loss_without_memory - loss_with_memory
+```
+
+Fast memory writes are utility-gated after a configurable warmup. Fusion gate
+biases receive utility feedback, so harmful memory closes the gate instead of
+remaining permanently injected.
+
 This is the first validated backward path for the block architecture. It does not yet claim full implicit DEQ/backbone training; that remains a separate migration step.
 
 ## Anti-Requirement
@@ -79,7 +100,8 @@ The old GPU shader path is still present because it owns current training/backwa
 
 Next migration steps:
 
-1. Add trainable parameter containers for embedding, fusion, state update, and DEQ transition.
-2. Implement block-level backward through those components, then implicit/adjoint DEQ gradients.
-3. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
-4. Retire token-serial DEQ as default once block path trains with parity.
+1. Replace scalar fusion feedback with full trainable fusion projections.
+2. Add trainable state update and DEQ transition parameters.
+3. Implement block-level backward through those components, then implicit/adjoint DEQ gradients.
+4. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
+5. Retire token-serial DEQ as default once block path trains with parity.

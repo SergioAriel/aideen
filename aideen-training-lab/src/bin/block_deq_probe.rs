@@ -7,7 +7,12 @@ fn main() {
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 4);
     let use_memory = env_bool("AIDEEN_BLOCK_DEQ_MEMORY", false);
     let train_decoder = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DECODER", true);
+    let train_embedding = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_EMBED", true);
     let decoder_lr = env_f32("AIDEEN_BLOCK_DEQ_DECODER_LR", 0.25);
+    let embed_lr = env_f32("AIDEEN_BLOCK_DEQ_EMBED_LR", 0.05);
+    let gate_lr = env_f32("AIDEEN_BLOCK_DEQ_GATE_LR", 0.2);
+    let memory_warmup_writes = env_usize("AIDEEN_BLOCK_DEQ_MEMORY_WARMUP_WRITES", 1);
+    let memory_write_min_utility = env_f32("AIDEEN_BLOCK_DEQ_MEMORY_WRITE_MIN_UTILITY", 0.0);
 
     let mut config = ArchitectureConfig {
         d_r: env_usize("AIDEEN_BLOCK_DEQ_D", 32),
@@ -25,7 +30,7 @@ fn main() {
     let mut total_tokens = 0usize;
 
     println!(
-        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={} train_decoder={} decoder_lr={}",
+        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={} train_decoder={} train_embedding={} decoder_lr={} embed_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={}",
         batch,
         block_len,
         config.d_r,
@@ -33,46 +38,93 @@ fn main() {
         steps,
         use_memory,
         train_decoder,
-        decoder_lr
+        train_embedding,
+        decoder_lr,
+        embed_lr,
+        gate_lr,
+        memory_warmup_writes,
+        memory_write_min_utility
     );
 
     for step in 0..steps {
         let tokens = make_tokens(batch, block_len, step, config.vocab_size);
-        let out = model.forward_block(&tokens, batch, block_len, &h_curr, use_memory);
         let targets = make_next_token_targets(&tokens, config.vocab_size);
+        let loss_without_memory = if use_memory {
+            let ablated =
+                model.forward_block_with_options(&tokens, batch, block_len, &h_curr, false, false);
+            Some(block_loss_for_targets(&ablated.logits, &targets))
+        } else {
+            None
+        };
+        let out =
+            model.forward_block_with_options(&tokens, batch, block_len, &h_curr, use_memory, false);
         let loss = block_loss_for_targets(&out.logits, &targets);
-        let train_loss = if train_decoder {
+        let memory_utility = loss_without_memory.map(|ablated| ablated - loss);
+        let write_memory = use_memory
+            && (step < memory_warmup_writes
+                || memory_utility.unwrap_or(f32::NEG_INFINITY) >= memory_write_min_utility);
+        if write_memory {
+            model
+                .fast_memory
+                .write_from_block(&out.x, &h_curr, &out.z_star, &out.h_curr);
+        }
+        if use_memory {
+            model.train_memory_gates_from_utility(memory_utility.unwrap_or(0.0), gate_lr);
+        }
+        let train_out = if train_decoder {
             Some(model.train_decoder_on_block(&out.z_star, &targets, decoder_lr))
+        } else {
+            None
+        };
+        let embed_grad_rms = if train_embedding {
+            train_out.as_ref().map(|train_out| {
+                model.train_embedding_straight_through(&tokens, &train_out.grad_z, embed_lr)
+            })
         } else {
             None
         };
         total_loss += loss * (batch * block_len) as f32;
         total_tokens += batch * block_len;
         h_curr = out.h_curr;
-        if use_memory && step % 2 == 1 {
+        if write_memory && step % 2 == 1 {
             model.fpm.consolidate_from_fast(&model.fast_memory);
         }
         let delta_h = h_rms(&h_curr);
-        if let Some(train_loss) = train_loss {
+        let (fast_bias, fpm_bias) = model.fusion.biases();
+        if let Some(train_out) = train_out {
             let post_logits = model.decoder.forward(&out.z_star);
             let post_loss = block_loss_for_targets(&post_logits, &targets);
             println!(
-                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
+                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e}",
                 step,
                 loss,
-                train_loss,
+                train_out.loss,
                 post_loss,
+                memory_utility.unwrap_or(0.0),
+                write_memory,
+                model.fast_memory.len(),
+                model.fpm.len(),
+                fast_bias,
+                fpm_bias,
                 out.deq_iterations,
                 out.deq_residual,
                 out.fast_gate_mean,
                 out.fpm_gate_mean,
-                delta_h
+                delta_h,
+                tensor_rms(&train_out.grad_z),
+                embed_grad_rms.unwrap_or(0.0)
             );
         } else {
             println!(
-                "step={} loss={:.4} deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
+                "step={} loss={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
                 step,
                 loss,
+                memory_utility.unwrap_or(0.0),
+                write_memory,
+                model.fast_memory.len(),
+                model.fpm.len(),
+                fast_bias,
+                fpm_bias,
                 out.deq_iterations,
                 out.deq_residual,
                 out.fast_gate_mean,
@@ -143,6 +195,11 @@ fn cross_entropy_at(
 fn h_rms(h: &Tensor2) -> f32 {
     let ss = h.data.iter().map(|x| x * x).sum::<f32>();
     (ss / h.data.len().max(1) as f32).sqrt()
+}
+
+fn tensor_rms(t: &aideen_backbone::block_deq_model::Tensor3) -> f32 {
+    let ss = t.data.iter().map(|x| x * x).sum::<f32>();
+    (ss / t.data.len().max(1) as f32).sqrt()
 }
 
 fn env_usize(name: &str, default: usize) -> usize {

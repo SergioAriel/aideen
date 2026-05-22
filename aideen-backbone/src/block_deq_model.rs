@@ -120,6 +120,8 @@ pub struct BlockDeqOutput {
 pub struct ModelBlockOutput {
     pub logits: Tensor3,
     pub h_curr: Tensor2,
+    pub x: Tensor3,
+    pub memory: Tensor3,
     pub z_star: Tensor3,
     pub deq_iterations: usize,
     pub deq_residual: f32,
@@ -131,13 +133,22 @@ pub struct ModelBlockOutput {
 pub struct TokenEmbedding {
     vocab_size: usize,
     d_model: usize,
+    table: Vec<f32>,
 }
 
 impl TokenEmbedding {
     pub fn new(vocab_size: usize, d_model: usize) -> Self {
+        let mut table = vec![0.0; vocab_size.max(1) * d_model];
+        for tok in 0..vocab_size.max(1) {
+            for d in 0..d_model {
+                let phase = ((tok + 1) * (d + 3)) as f32 * 0.017;
+                table[tok * d_model + d] = phase.sin() * 0.1;
+            }
+        }
         Self {
             vocab_size,
             d_model,
+            table,
         }
     }
 
@@ -145,9 +156,34 @@ impl TokenEmbedding {
         assert_eq!(tokens.len(), batch * block_len);
         Tensor3::from_fn(batch, block_len, self.d_model, |b, k, d| {
             let tok = tokens[b * block_len + k] as usize % self.vocab_size.max(1);
-            let phase = ((tok + 1) * (d + 3)) as f32 * 0.017;
-            phase.sin() * 0.1
+            self.table[tok * self.d_model + d]
         })
+    }
+
+    pub fn train_straight_through(&mut self, tokens: &[u32], grad_x: &Tensor3, lr: f32) -> f32 {
+        assert_eq!(tokens.len(), grad_x.b * grad_x.k);
+        let mut grad = vec![0.0; self.table.len()];
+        let mut counts = vec![0.0f32; self.vocab_size.max(1)];
+        let mut grad_rms = 0.0;
+        for bi in 0..grad_x.b {
+            for ti in 0..grad_x.k {
+                let tok = tokens[bi * grad_x.k + ti] as usize % self.vocab_size.max(1);
+                counts[tok] += 1.0;
+                for di in 0..self.d_model {
+                    let g = grad_x.get(bi, ti, di);
+                    grad[tok * self.d_model + di] += g;
+                    grad_rms += g * g;
+                }
+            }
+        }
+        for tok in 0..self.vocab_size.max(1) {
+            let inv = 1.0 / counts[tok].max(1.0);
+            for di in 0..self.d_model {
+                let idx = tok * self.d_model + di;
+                self.table[idx] -= lr * (grad[idx] * inv).clamp(-1.0, 1.0);
+            }
+        }
+        (grad_rms / grad_x.data.len().max(1) as f32).sqrt()
     }
 }
 
@@ -171,6 +207,14 @@ impl FastAssociativeMemory {
 
     pub fn retrieve(&self, query: &Tensor3) -> Tensor3 {
         retrieve_latent_bank(query, &self.keys, &self.values, self.d_model)
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     pub fn write_from_block(
@@ -232,6 +276,14 @@ impl SlowFpmMemory {
         retrieve_latent_bank(query, &self.proto_keys, &self.proto_values, self.d_model)
     }
 
+    pub fn len(&self) -> usize {
+        self.proto_keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.proto_keys.is_empty()
+    }
+
     pub fn consolidate_from_fast(&mut self, fast: &FastAssociativeMemory) {
         for (key, value) in fast.keys.iter().zip(fast.values.iter()) {
             if self.proto_keys.len() < self.max_prototypes {
@@ -261,6 +313,8 @@ impl SlowFpmMemory {
 
 #[derive(Clone, Debug)]
 pub struct MemoryFusion {
+    fast_bias: f32,
+    fpm_bias: f32,
     pub last_fast_gate_mean: f32,
     pub last_fpm_gate_mean: f32,
 }
@@ -268,6 +322,8 @@ pub struct MemoryFusion {
 impl MemoryFusion {
     pub fn new() -> Self {
         Self {
+            fast_bias: 0.0,
+            fpm_bias: 0.0,
             last_fast_gate_mean: 0.0,
             last_fpm_gate_mean: 0.0,
         }
@@ -293,8 +349,8 @@ impl MemoryFusion {
                     let hf = h_prev.get(bi, di);
                     let fast = r_fast.get(bi, ti, di);
                     let fpm = r_fpm.get(bi, ti, di);
-                    let g_fast = sigmoid(0.5 * xf + 0.25 * hf + fast);
-                    let g_fpm = sigmoid(0.25 * xf + 0.25 * hf + fpm);
+                    let g_fast = sigmoid(self.fast_bias + 0.5 * xf + 0.25 * hf + fast);
+                    let g_fpm = sigmoid(self.fpm_bias + 0.25 * xf + 0.25 * hf + fpm);
                     out.set(bi, ti, di, g_fast * fast + g_fpm * fpm);
                     fast_sum += g_fast;
                     fpm_sum += g_fpm;
@@ -305,6 +361,16 @@ impl MemoryFusion {
         self.last_fast_gate_mean = fast_sum / n.max(1.0);
         self.last_fpm_gate_mean = fpm_sum / n.max(1.0);
         out
+    }
+
+    pub fn apply_utility_feedback(&mut self, utility: f32, lr: f32) {
+        let signal = utility.clamp(-1.0, 1.0);
+        self.fast_bias = (self.fast_bias + lr * signal).clamp(-4.0, 4.0);
+        self.fpm_bias = (self.fpm_bias + 0.5 * lr * signal).clamp(-4.0, 4.0);
+    }
+
+    pub fn biases(&self) -> (f32, f32) {
+        (self.fast_bias, self.fpm_bias)
     }
 }
 
@@ -429,6 +495,12 @@ pub struct Decoder {
     bias: Vec<f32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct DecoderTrainOutput {
+    pub loss: f32,
+    pub grad_z: Tensor3,
+}
+
 impl Decoder {
     pub fn new(vocab_size: usize, d_model: usize) -> Self {
         let mut weight = vec![0.0; vocab_size * d_model];
@@ -457,15 +529,24 @@ impl Decoder {
         })
     }
 
-    pub fn train_cross_entropy(&mut self, z_star: &Tensor3, targets: &[u32], lr: f32) -> f32 {
+    pub fn train_cross_entropy(
+        &mut self,
+        z_star: &Tensor3,
+        targets: &[u32],
+        lr: f32,
+    ) -> DecoderTrainOutput {
         assert_eq!(z_star.d, self.d_model);
         assert_eq!(targets.len(), z_star.b * z_star.k);
         if self.vocab_size == 0 {
-            return 0.0;
+            return DecoderTrainOutput {
+                loss: 0.0,
+                grad_z: Tensor3::zeros(z_star.b, z_star.k, z_star.d),
+            };
         }
 
         let mut grad_w = vec![0.0; self.weight.len()];
         let mut grad_b = vec![0.0; self.bias.len()];
+        let mut grad_z = Tensor3::zeros(z_star.b, z_star.k, z_star.d);
         let mut loss = 0.0;
         let n = (z_star.b * z_star.k).max(1) as f32;
         let mut logits = vec![0.0; self.vocab_size];
@@ -502,6 +583,8 @@ impl Decoder {
                     grad_b[v] += grad;
                     for di in 0..self.d_model {
                         grad_w[v * self.d_model + di] += grad * z_star.get(bi, ti, di);
+                        let prev = grad_z.get(bi, ti, di);
+                        grad_z.set(bi, ti, di, prev + grad * self.weight[v * self.d_model + di]);
                     }
                 }
             }
@@ -515,7 +598,10 @@ impl Decoder {
             *b -= lr * g.clamp(-clip, clip);
         }
 
-        loss / n
+        DecoderTrainOutput {
+            loss: loss / n,
+            grad_z,
+        }
     }
 }
 
@@ -551,23 +637,45 @@ impl BlockDeqModel {
         h_prev: &Tensor2,
         train: bool,
     ) -> ModelBlockOutput {
+        self.forward_block_with_options(tokens, batch, block_len, h_prev, true, train)
+    }
+
+    pub fn forward_block_with_options(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        use_memory: bool,
+        write_memory: bool,
+    ) -> ModelBlockOutput {
         assert_eq!(h_prev.b, batch);
         let x = self.embed.forward(tokens, batch, block_len);
         let q = make_memory_query(&x, h_prev);
-        let r_fast = self.fast_memory.retrieve(&q);
-        let r_fpm = self.fpm.retrieve(&q);
+        let r_fast = if use_memory {
+            self.fast_memory.retrieve(&q)
+        } else {
+            Tensor3::zeros(batch, block_len, x.d)
+        };
+        let r_fpm = if use_memory {
+            self.fpm.retrieve(&q)
+        } else {
+            Tensor3::zeros(batch, block_len, x.d)
+        };
         let memory = self.fusion.forward(&x, h_prev, &r_fast, &r_fpm);
         let deq_out = self.deq.solve(&x, h_prev, &memory);
         let logits = self.decoder.forward(&deq_out.z_star);
         let summary = deq_out.z_star.last_position();
         let h_curr = self.state_update.forward(h_prev, &summary);
-        if train {
+        if write_memory {
             self.fast_memory
                 .write_from_block(&x, h_prev, &deq_out.z_star, &h_curr);
         }
         ModelBlockOutput {
             logits,
             h_curr,
+            x,
+            memory,
             z_star: deq_out.z_star,
             deq_iterations: deq_out.iterations,
             deq_residual: deq_out.residual,
@@ -576,8 +684,26 @@ impl BlockDeqModel {
         }
     }
 
-    pub fn train_decoder_on_block(&mut self, z_star: &Tensor3, targets: &[u32], lr: f32) -> f32 {
+    pub fn train_decoder_on_block(
+        &mut self,
+        z_star: &Tensor3,
+        targets: &[u32],
+        lr: f32,
+    ) -> DecoderTrainOutput {
         self.decoder.train_cross_entropy(z_star, targets, lr)
+    }
+
+    pub fn train_embedding_straight_through(
+        &mut self,
+        tokens: &[u32],
+        grad_z: &Tensor3,
+        lr: f32,
+    ) -> f32 {
+        self.embed.train_straight_through(tokens, grad_z, lr)
+    }
+
+    pub fn train_memory_gates_from_utility(&mut self, utility: f32, lr: f32) {
+        self.fusion.apply_utility_feedback(utility, lr);
     }
 }
 
@@ -686,6 +812,34 @@ mod tests {
     }
 
     #[test]
+    fn memory_read_and_write_are_separate_options() {
+        let config = small_config();
+        let mut model = BlockDeqModel::new(&config, 64, 8);
+        let h_prev = Tensor2::zeros(1, config.d_r);
+        let tokens = [1, 2, 3, 4];
+
+        let _ = model.forward_block_with_options(&tokens, 1, 4, &h_prev, false, true);
+        assert_eq!(model.fast_memory.len(), 4);
+
+        let without_memory = model.forward_block_with_options(&tokens, 1, 4, &h_prev, false, false);
+        let with_memory = model.forward_block_with_options(&tokens, 1, 4, &h_prev, true, false);
+
+        assert_ne!(without_memory.memory.data, with_memory.memory.data);
+        assert_eq!(model.fast_memory.len(), 4);
+    }
+
+    #[test]
+    fn memory_gate_feedback_closes_on_negative_utility() {
+        let mut fusion = MemoryFusion::new();
+        let before = fusion.biases();
+        fusion.apply_utility_feedback(-0.5, 0.2);
+        let after = fusion.biases();
+
+        assert!(after.0 < before.0);
+        assert!(after.1 < before.1);
+    }
+
+    #[test]
     fn causal_mixer_couples_previous_positions() {
         let u = Tensor3::from_fn(1, 3, 2, |_, k, d| if k == 0 && d == 0 { 1.0 } else { 0.0 });
         let mixed = CausalMixer::forward(&u);
@@ -718,6 +872,25 @@ mod tests {
         }
         let after = decoder.train_cross_entropy(&z, &targets, 0.0);
 
-        assert!(after < before, "before={before} after={after}");
+        assert!(
+            after.loss < before.loss,
+            "before={} after={}",
+            before.loss,
+            after.loss
+        );
+        assert_eq!((after.grad_z.b, after.grad_z.k, after.grad_z.d), (1, 4, 3));
+    }
+
+    #[test]
+    fn embedding_straight_through_updates_token_rows() {
+        let mut embed = TokenEmbedding::new(8, 4);
+        let before = embed.forward(&[2, 2], 1, 2);
+        let grad = Tensor3::from_fn(1, 2, 4, |_, _, d| if d == 0 { 0.5 } else { 0.0 });
+        let grad_rms = embed.train_straight_through(&[2, 2], &grad, 0.1);
+        let after = embed.forward(&[2, 2], 1, 2);
+
+        assert!(grad_rms > 0.0);
+        assert!(after.get(0, 0, 0) < before.get(0, 0, 0));
+        assert_eq!(after.get(0, 0, 1), before.get(0, 0, 1));
     }
 }
