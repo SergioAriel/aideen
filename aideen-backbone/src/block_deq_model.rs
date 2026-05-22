@@ -130,6 +130,61 @@ pub struct ModelBlockOutput {
 }
 
 #[derive(Clone, Debug)]
+pub struct BlockTrainConfig {
+    pub use_memory: bool,
+    pub train_decoder: bool,
+    pub train_embedding: bool,
+    pub decoder_lr: f32,
+    pub embed_lr: f32,
+    pub gate_lr: f32,
+    pub memory_warmup_writes: usize,
+    pub memory_write_min_utility: f32,
+    pub consolidate_fpm: bool,
+}
+
+impl Default for BlockTrainConfig {
+    fn default() -> Self {
+        Self {
+            use_memory: false,
+            train_decoder: true,
+            train_embedding: true,
+            decoder_lr: 0.25,
+            embed_lr: 0.05,
+            gate_lr: 0.2,
+            memory_warmup_writes: 1,
+            memory_write_min_utility: 0.0,
+            consolidate_fpm: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockTrainMetrics {
+    pub loss_pre: f32,
+    pub loss_train: f32,
+    pub loss_post: f32,
+    pub memory_utility: f32,
+    pub memory_written: bool,
+    pub fast_entries: usize,
+    pub fpm_prototypes: usize,
+    pub fast_gate_bias: f32,
+    pub fpm_gate_bias: f32,
+    pub deq_iterations: usize,
+    pub deq_residual: f32,
+    pub fast_gate_mean: f32,
+    pub fpm_gate_mean: f32,
+    pub h_rms: f32,
+    pub grad_z_rms: f32,
+    pub embed_grad_rms: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockTrainStepOutput {
+    pub h_curr: Tensor2,
+    pub metrics: BlockTrainMetrics,
+}
+
+#[derive(Clone, Debug)]
 pub struct TokenEmbedding {
     vocab_size: usize,
     d_model: usize,
@@ -705,6 +760,134 @@ impl BlockDeqModel {
     pub fn train_memory_gates_from_utility(&mut self, utility: f32, lr: f32) {
         self.fusion.apply_utility_feedback(utility, lr);
     }
+
+    pub fn train_block_step(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        step: usize,
+        train: &BlockTrainConfig,
+    ) -> BlockTrainStepOutput {
+        let targets = next_token_targets(tokens, self.decoder.vocab_size);
+        let loss_without_memory = if train.use_memory {
+            let ablated =
+                self.forward_block_with_options(tokens, batch, block_len, h_prev, false, false);
+            Some(block_cross_entropy_loss(&ablated.logits, &targets))
+        } else {
+            None
+        };
+
+        let out = self.forward_block_with_options(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            train.use_memory,
+            false,
+        );
+        let loss_pre = block_cross_entropy_loss(&out.logits, &targets);
+        let memory_utility = loss_without_memory
+            .map(|loss| loss - loss_pre)
+            .unwrap_or(0.0);
+        let memory_written = train.use_memory
+            && (step < train.memory_warmup_writes
+                || memory_utility >= train.memory_write_min_utility);
+        if memory_written {
+            self.fast_memory
+                .write_from_block(&out.x, h_prev, &out.z_star, &out.h_curr);
+        }
+        if train.use_memory {
+            self.train_memory_gates_from_utility(memory_utility, train.gate_lr);
+        }
+
+        let train_out = if train.train_decoder {
+            Some(self.train_decoder_on_block(&out.z_star, &targets, train.decoder_lr))
+        } else {
+            None
+        };
+        let embed_grad_rms = if train.train_embedding {
+            train_out.as_ref().map_or(0.0, |train_out| {
+                self.train_embedding_straight_through(tokens, &train_out.grad_z, train.embed_lr)
+            })
+        } else {
+            0.0
+        };
+        if memory_written && train.consolidate_fpm && step % 2 == 1 {
+            self.fpm.consolidate_from_fast(&self.fast_memory);
+        }
+        let post_logits = self.decoder.forward(&out.z_star);
+        let loss_post = block_cross_entropy_loss(&post_logits, &targets);
+        let (fast_gate_bias, fpm_gate_bias) = self.fusion.biases();
+        let metrics = BlockTrainMetrics {
+            loss_pre,
+            loss_train: train_out.as_ref().map_or(loss_pre, |out| out.loss),
+            loss_post,
+            memory_utility,
+            memory_written,
+            fast_entries: self.fast_memory.len(),
+            fpm_prototypes: self.fpm.len(),
+            fast_gate_bias,
+            fpm_gate_bias,
+            deq_iterations: out.deq_iterations,
+            deq_residual: out.deq_residual,
+            fast_gate_mean: out.fast_gate_mean,
+            fpm_gate_mean: out.fpm_gate_mean,
+            h_rms: tensor2_rms(&out.h_curr),
+            grad_z_rms: train_out
+                .as_ref()
+                .map_or(0.0, |out| tensor3_rms(&out.grad_z)),
+            embed_grad_rms,
+        };
+        BlockTrainStepOutput {
+            h_curr: out.h_curr,
+            metrics,
+        }
+    }
+}
+
+pub fn next_token_targets(tokens: &[u32], vocab: usize) -> Vec<u32> {
+    tokens
+        .iter()
+        .map(|tok| ((*tok as usize + 1) % vocab.max(1)) as u32)
+        .collect()
+}
+
+pub fn block_cross_entropy_loss(logits: &Tensor3, targets: &[u32]) -> f32 {
+    assert_eq!(targets.len(), logits.b * logits.k);
+    let mut loss = 0.0;
+    let mut n = 0usize;
+    for b in 0..logits.b {
+        for k in 0..logits.k {
+            let target = targets[b * logits.k + k] as usize % logits.d.max(1);
+            loss += cross_entropy_at(logits, b, k, target);
+            n += 1;
+        }
+    }
+    loss / n.max(1) as f32
+}
+
+fn cross_entropy_at(logits: &Tensor3, b: usize, k: usize, target: usize) -> f32 {
+    let mut max_logit = f32::NEG_INFINITY;
+    for v in 0..logits.d {
+        max_logit = max_logit.max(logits.get(b, k, v));
+    }
+    let mut denom = 0.0;
+    for v in 0..logits.d {
+        denom += (logits.get(b, k, v) - max_logit).exp();
+    }
+    -(logits.get(b, k, target % logits.d) - max_logit - denom.max(1.0e-8).ln())
+}
+
+pub fn tensor2_rms(t: &Tensor2) -> f32 {
+    let ss = t.data.iter().map(|x| x * x).sum::<f32>();
+    (ss / t.data.len().max(1) as f32).sqrt()
+}
+
+pub fn tensor3_rms(t: &Tensor3) -> f32 {
+    let ss = t.data.iter().map(|x| x * x).sum::<f32>();
+    (ss / t.data.len().max(1) as f32).sqrt()
 }
 
 fn make_memory_query(x: &Tensor3, h_prev: &Tensor2) -> Tensor3 {
@@ -837,6 +1020,25 @@ mod tests {
 
         assert!(after.0 < before.0);
         assert!(after.1 < before.1);
+    }
+
+    #[test]
+    fn train_block_step_returns_metrics_and_next_state() {
+        let config = small_config();
+        let mut model = BlockDeqModel::new(&config, 64, 8);
+        let h_prev = Tensor2::zeros(1, config.d_r);
+        let train = BlockTrainConfig {
+            use_memory: true,
+            memory_warmup_writes: 1,
+            ..BlockTrainConfig::default()
+        };
+        let out = model.train_block_step(&[1, 2, 3, 4], 1, 4, &h_prev, 0, &train);
+
+        assert_eq!((out.h_curr.b, out.h_curr.d), (1, config.d_r));
+        assert!(out.metrics.loss_pre.is_finite());
+        assert!(out.metrics.loss_post.is_finite());
+        assert!(out.metrics.memory_written);
+        assert_eq!(out.metrics.fast_entries, 4);
     }
 
     #[test]

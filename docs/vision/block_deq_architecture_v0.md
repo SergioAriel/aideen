@@ -31,6 +31,8 @@ Rust module:
 It introduces:
 
 - `BlockDeqModel`
+- `BlockTrainConfig`
+- `BlockTrainMetrics`
 - `BlockDeq`
 - `DeqTransition`
 - `CausalMixer`
@@ -79,6 +81,9 @@ memory_utility = loss_without_memory - loss_with_memory
 Fast memory writes are utility-gated after a configurable warmup. Fusion gate
 biases receive utility feedback, so harmful memory closes the gate instead of
 remaining permanently injected.
+
+The training logic now lives in `BlockDeqModel::train_block_step`, not in the
+probe binary. The probe is only a thin executable around that API.
 
 This is the first validated backward path for the block architecture. It does not yet claim full implicit DEQ/backbone training; that remains a separate migration step.
 
