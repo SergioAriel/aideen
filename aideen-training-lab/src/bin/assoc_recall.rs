@@ -854,6 +854,11 @@ fn format_assoc_forward_debug(trainer: &Trainer, fw: &[f32], label: &str, loss: 
 }
 
 fn main() {
+    if assoc_local_segment_mode() && std::env::var("AIDEEN_ASSOC_PERSISTENT").is_err() {
+        unsafe {
+            std::env::set_var("AIDEEN_ASSOC_PERSISTENT", "1");
+        }
+    }
     if std::env::var("AR_SEGMENT_MEMORY_TOKEN").is_ok()
         && std::env::var("AIDEEN_SEGMENT_MEMORY_TOKEN").is_err()
     {

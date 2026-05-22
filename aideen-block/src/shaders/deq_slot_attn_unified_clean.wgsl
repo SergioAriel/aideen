@@ -1487,7 +1487,10 @@ fn deq_slot_coord_unified_main(
                             } else {
                                 var denom = 0.0;
                                 for (var bank = 0u; bank < ASSOC_BANKS; bank = bank + 1u) {
-                                    persistent_max_score = max(persistent_max_score, assoc_scratch[1024u + bank]);
+                                    persistent_max_score = max(
+                                        persistent_max_score,
+                                        assoc_scratch[1024u + ASSOC_BANKS + 4u + bank]
+                                    );
                                 }
                                 for (var bank = 0u; bank < ASSOC_BANKS; bank = bank + 1u) {
                                     let e = exp(assoc_scratch[1024u + ASSOC_BANKS + 4u + bank] - persistent_max_score);
