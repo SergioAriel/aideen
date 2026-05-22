@@ -179,3 +179,15 @@ Implemented V0 probe:
 - Leaves default behavior off.
 
 This validates whether the stored object `state/input -> solved transition` is measurable and stable before the larger surgery required for true pre-solve conditioning.
+
+## Implementation note: inline transition-memory path
+
+The experiment was moved beyond the initial post-solve probe.
+
+When `AIDEEN_ASSOC_TRANSITION_MEMORY=1`:
+- `PrevHStarBuf` becomes the previous solved-state carrier for the transition path.
+- Assoc query/key source becomes `0.5 * (prev_h_star + x_t)` instead of literal previous token identity.
+- Assoc value becomes a normalized latent transition payload derived from `z*_t` and `z*_t - prev_h_star`.
+- The read happens inside `deq_slot_attn_unified_clean.wgsl` before the H update consumes `assoc_inj`, so it can affect the solve path.
+
+The previous separate post-solve stage is now only a diagnostic probe, enabled by `AIDEEN_ASSOC_TRANSITION_PROBE=1`.

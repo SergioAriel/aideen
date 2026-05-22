@@ -63,6 +63,7 @@ override ENABLE_ASSOC_PROTECT_OCCUPIED: bool = true;
 override ENABLE_ASSOC_SUPPRESS_VALUE_SOURCE: bool = true;
 override ENABLE_ASSOC_SALIENCE_REPLACE: bool = false;
 override ENABLE_ASSOC_READ: bool = true;
+override ENABLE_ASSOC_TRANSITION_MEMORY: bool = false;
 override ENABLE_ASSOC_POST_HSTAR: bool = false;
 override ENABLE_SEGMENT_MEMORY_TOKEN: bool = false;
 override ENABLE_ASSOC_PERSISTENT: bool = false;
@@ -1232,16 +1233,28 @@ fn deq_slot_coord_unified_main(
                     if (tid < ASSOC_RANK) {
                         var query_sig_sq = 0.0;
                         for (var j = 0u; j < d_model; j = j + 1u) {
-                            let query_src_j = PrevHStarBuf[prev_hstar_base + j];
+                            let query_src_j = select(
+                                PrevHStarBuf[prev_hstar_base + j],
+                                0.5 * (PrevHStarBuf[prev_hstar_base + j] + S_in[s_in_base + j]),
+                                ENABLE_ASSOC_TRANSITION_MEMORY,
+                            );
                             query_sig_sq = query_sig_sq + query_src_j * query_src_j;
                         }
                         let query_sig_rms = sqrt(query_sig_sq / max(1.0, f32(d_model)) + 1.0e-6);
                         var q_acc = 0.0;
                         let query_direct =
-                            PrevHStarBuf[prev_hstar_base + tid] / max(query_sig_rms, 1.0e-6);
+                            select(
+                                PrevHStarBuf[prev_hstar_base + tid],
+                                0.5 * (PrevHStarBuf[prev_hstar_base + tid] + S_in[s_in_base + tid]),
+                                ENABLE_ASSOC_TRANSITION_MEMORY,
+                            ) / max(query_sig_rms, 1.0e-6);
                         for (var j = 0u; j < d_model; j = j + 1u) {
                             let query_src_j =
-                                PrevHStarBuf[prev_hstar_base + j] / max(query_sig_rms, 1.0e-6);
+                                select(
+                                    PrevHStarBuf[prev_hstar_base + j],
+                                    0.5 * (PrevHStarBuf[prev_hstar_base + j] + S_in[s_in_base + j]),
+                                    ENABLE_ASSOC_TRANSITION_MEMORY,
+                                ) / max(query_sig_rms, 1.0e-6);
                             q_acc = q_acc
                                 + AllWeights[wq_assoc + j * ASSOC_RANK + tid]
                                 * query_src_j;
@@ -1274,7 +1287,11 @@ fn deq_slot_coord_unified_main(
                             let slot_anchor_root_read = hist_base + slot_anchor_base(d_model, h_slots);
                             var owner_query_sq = 0.0;
                             for (var j = 0u; j < d_model; j = j + 1u) {
-                                let query_src_j = PrevHStarBuf[prev_hstar_base + j];
+                                let query_src_j = select(
+                                    PrevHStarBuf[prev_hstar_base + j],
+                                    0.5 * (PrevHStarBuf[prev_hstar_base + j] + S_in[s_in_base + j]),
+                                    ENABLE_ASSOC_TRANSITION_MEMORY,
+                                );
                                 owner_query_sq = owner_query_sq + query_src_j * query_src_j;
                             }
                             let owner_query_rms = sqrt(
@@ -1288,7 +1305,11 @@ fn deq_slot_coord_unified_main(
                                 var dot = 0.0;
                                 for (var j = 0u; j < d_model; j = j + 1u) {
                                     let query_src_j =
-                                        PrevHStarBuf[prev_hstar_base + j] / max(owner_query_rms, 1.0e-6);
+                                        select(
+                                            PrevHStarBuf[prev_hstar_base + j],
+                                            0.5 * (PrevHStarBuf[prev_hstar_base + j] + S_in[s_in_base + j]),
+                                            ENABLE_ASSOC_TRANSITION_MEMORY,
+                                        ) / max(owner_query_rms, 1.0e-6);
                                     let anchor_j = AllWeights[owner_off + j];
                                     anchor_sq = anchor_sq + anchor_j * anchor_j;
                                     dot = dot + query_src_j * anchor_j;
@@ -2437,15 +2458,27 @@ fn deq_slot_coord_unified_main(
             if (tid < ASSOC_RANK) {
                 var prev_sig_sq = 0.0;
                 for (var j = 0u; j < d_model; j = j + 1u) {
-                    let prev_sig_j = PrevHStarBuf[prev_hstar_base + j];
+                    let prev_sig_j = select(
+                        PrevHStarBuf[prev_hstar_base + j],
+                        0.5 * (PrevHStarBuf[prev_hstar_base + j] + S_in[s_in_base + j]),
+                        ENABLE_ASSOC_TRANSITION_MEMORY,
+                    );
                     prev_sig_sq = prev_sig_sq + prev_sig_j * prev_sig_j;
                 }
                 let prev_sig_rms = sqrt(prev_sig_sq / max(1.0, f32(d_model)) + 1.0e-6);
                 let direct_key =
-                    PrevHStarBuf[prev_hstar_base + tid] / max(prev_sig_rms, 1.0e-6);
+                    select(
+                        PrevHStarBuf[prev_hstar_base + tid],
+                        0.5 * (PrevHStarBuf[prev_hstar_base + tid] + S_in[s_in_base + tid]),
+                        ENABLE_ASSOC_TRANSITION_MEMORY,
+                    ) / max(prev_sig_rms, 1.0e-6);
                 var k_acc = 0.0;
                 for (var j = 0u; j < d_model; j = j + 1u) {
-                    let prev_sig_j = PrevHStarBuf[prev_hstar_base + j] / max(prev_sig_rms, 1.0e-6); // associative source at t-1
+                    let prev_sig_j = select(
+                        PrevHStarBuf[prev_hstar_base + j],
+                        0.5 * (PrevHStarBuf[prev_hstar_base + j] + S_in[s_in_base + j]),
+                        ENABLE_ASSOC_TRANSITION_MEMORY,
+                    ) / max(prev_sig_rms, 1.0e-6); // associative source at t-1 or transition key source
                     k_acc = k_acc + AllWeights[wk_assoc + j * ASSOC_RANK + tid] * prev_sig_j;
                 }
                 // Reuse attention-local workgroup scratch in the post-solve assoc write path.
@@ -2471,8 +2504,18 @@ fn deq_slot_coord_unified_main(
                 }
             }
             workgroupBarrier();
-            assoc_value0 = S_in[s_in_base + d0] / max(event_curr_rms, 1.0e-6);
-            assoc_value1 = S_in[s_in_base + d1] / max(event_curr_rms, 1.0e-6);
+            let transition_delta0 = H_curr[h_base + slot_offset + d0] - PrevHStarBuf[prev_hstar_base + d0];
+            let transition_delta1 = H_curr[h_base + slot_offset + d1] - PrevHStarBuf[prev_hstar_base + d1];
+            assoc_value0 = select(
+                S_in[s_in_base + d0] / max(event_curr_rms, 1.0e-6),
+                0.5 * H_curr[h_base + slot_offset + d0] + 0.5 * transition_delta0,
+                ENABLE_ASSOC_TRANSITION_MEMORY,
+            );
+            assoc_value1 = select(
+                S_in[s_in_base + d1] / max(event_curr_rms, 1.0e-6),
+                0.5 * H_curr[h_base + slot_offset + d1] + 0.5 * transition_delta1,
+                ENABLE_ASSOC_TRANSITION_MEMORY,
+            );
             Scratch[signal_base + d0] = assoc_value0;
             Scratch[signal_base + d1] = assoc_value1;
             shared_vals[tid] = assoc_value0 * assoc_value0 + assoc_value1 * assoc_value1;
@@ -2486,7 +2529,7 @@ fn deq_slot_coord_unified_main(
             let assoc_value_rms = sqrt(shared_vals[0] * inv_d_model + 1.0e-6);
             assoc_value0 = Scratch[signal_base + d0] / max(assoc_value_rms, 1.0e-6);
             assoc_value1 = Scratch[signal_base + d1] / max(assoc_value_rms, 1.0e-6);
-            let assoc_rel_mix = clamp(ASSOC_REL_VALUE_MIX, 0.0, 1.0);
+            let assoc_rel_mix = select(clamp(ASSOC_REL_VALUE_MIX, 0.0, 1.0), 0.0, ENABLE_ASSOC_TRANSITION_MEMORY);
             var prev_value_sq = 0.0;
             for (var j = 0u; j < d_model; j = j + 1u) {
                 let prev_j = PrevHStarBuf[prev_hstar_base + j];
@@ -2943,11 +2986,18 @@ fn deq_slot_coord_unified_main(
                 // keep workgroup ordering aligned before PrevHStar write
             }
             workgroupBarrier();
-            // Save the literal token source for the next query/key. This buffer is the
-            // causal address trace for Assoc, so it must not depend on a DEQ scratch
-            // signal that can be zero in long/segmented runs.
-            PrevHStarBuf[prev_hstar_base + d0] = assoc_value0;
-            PrevHStarBuf[prev_hstar_base + d1] = assoc_value1;
+            // Legacy mode stores literal token source. Transition-memory mode stores
+            // the solved state so the next token can query/write from (h_prev, x_t).
+            PrevHStarBuf[prev_hstar_base + d0] = select(
+                assoc_value0,
+                H_curr[h_base + slot_offset + d0],
+                ENABLE_ASSOC_TRANSITION_MEMORY,
+            );
+            PrevHStarBuf[prev_hstar_base + d1] = select(
+                assoc_value1,
+                H_curr[h_base + slot_offset + d1],
+                ENABLE_ASSOC_TRANSITION_MEMORY,
+            );
             storageBarrier();
         }
         if (debug_on && slot_idx == 0u && tid == 0u && t == 0u) {

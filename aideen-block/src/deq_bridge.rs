@@ -1542,7 +1542,7 @@ impl RustDeqBridge {
             solve_pool_bg1_layout,
             solve_pool_bg1,
             assoc_transition_bg,
-            assoc_transition_enabled: assoc_cfg.transition_memory,
+            assoc_transition_enabled: assoc_cfg.transition_probe,
             update_params_buf,
             update_grad_mat_buf,
             update_grad_vec_buf,

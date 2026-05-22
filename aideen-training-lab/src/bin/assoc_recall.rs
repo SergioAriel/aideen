@@ -1549,13 +1549,19 @@ fn main() {
                 if let Some(gpu) = trainer.gpu_deq.as_ref() {
                     let fw = gpu.read_debug_buffer();
                     if eval_idx == 0 {
-                        let transition_debug = if std::env::var("AIDEEN_ASSOC_TRANSITION_MEMORY")
+                        let transition_debug = if std::env::var("AIDEEN_ASSOC_TRANSITION_PROBE")
                             .ok()
                             .as_deref()
                             == Some("1")
                         {
                             format_assoc_transition_debug(&trainer, seq.len())
                                 .unwrap_or_else(|| "transition=NA".to_string())
+                        } else if std::env::var("AIDEEN_ASSOC_TRANSITION_MEMORY")
+                            .ok()
+                            .as_deref()
+                            == Some("1")
+                        {
+                            "transition_inline=on".to_string()
                         } else {
                             "transition=off".to_string()
                         };
