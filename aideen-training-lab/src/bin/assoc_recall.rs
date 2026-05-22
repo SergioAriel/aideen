@@ -853,6 +853,49 @@ fn format_assoc_forward_debug(trainer: &Trainer, fw: &[f32], label: &str, loss: 
     )
 }
 
+#[cfg(feature = "wgpu")]
+fn format_assoc_transition_debug(trainer: &Trainer, seq_len: usize) -> Option<String> {
+    let gpu = trainer.gpu_deq.as_ref()?;
+    let dbg = gpu.read_assoc_transition_debug_seq(seq_len as u32);
+    if dbg.is_empty() {
+        return None;
+    }
+    let h = trainer.config.h_slots;
+    let mut score_sum = 0.0f32;
+    let mut score_max = f32::NEG_INFINITY;
+    let mut write_sum = 0.0f32;
+    let mut usage_sum = 0.0f32;
+    let mut n = 0.0f32;
+    for token in 0..seq_len {
+        for slot in 0..h {
+            let base = (token * h + slot) * 4;
+            if dbg.len() <= base + 3 {
+                continue;
+            }
+            let score = dbg[base];
+            let write = dbg[base + 2];
+            let usage = dbg[base + 3];
+            if score.is_finite() {
+                score_sum += score;
+                score_max = score_max.max(score);
+            }
+            write_sum += write;
+            usage_sum += usage;
+            n += 1.0;
+        }
+    }
+    if n <= 0.0 {
+        return None;
+    }
+    Some(format!(
+        "transition(score_avg={:.3e},score_max={:.3e},write_avg={:.3e},usage_avg={:.3e})",
+        score_sum / n,
+        score_max,
+        write_sum / n,
+        usage_sum / n,
+    ))
+}
+
 fn main() {
     if assoc_local_segment_mode() && std::env::var("AIDEEN_ASSOC_PERSISTENT").is_err() {
         unsafe {
@@ -1506,8 +1549,18 @@ fn main() {
                 if let Some(gpu) = trainer.gpu_deq.as_ref() {
                     let fw = gpu.read_debug_buffer();
                     if eval_idx == 0 {
+                        let transition_debug = if std::env::var("AIDEEN_ASSOC_TRANSITION_MEMORY")
+                            .ok()
+                            .as_deref()
+                            == Some("1")
+                        {
+                            format_assoc_transition_debug(&trainer, seq.len())
+                                .unwrap_or_else(|| "transition=NA".to_string())
+                        } else {
+                            "transition=off".to_string()
+                        };
                         gap_debug_line = Some(format!(
-                            "{} trace=[{}]",
+                            "{} {} trace=[{}]",
                             format_assoc_forward_debug(
                                 &trainer,
                                 &fw,
@@ -1520,6 +1573,7 @@ fn main() {
                                 ),
                                 loss,
                             ),
+                            transition_debug,
                             case_trace
                                 .as_ref()
                                 .map(|t| t.join(" || "))

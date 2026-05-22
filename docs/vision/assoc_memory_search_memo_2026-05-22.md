@@ -163,3 +163,19 @@ Only after that should we choose whether to prototype:
 - a parallel congruence stage
 - a binding-based memory
 - or a state-level memory
+
+## Implementation note: transition-memory V0 probe
+
+The first implementation on `feature/assoc-transition-memory-v0` is intentionally a probe, not the final pre-solve memory conditioner.
+
+Reason:
+- The current serial token loop and `h_curr` lifecycle live inside `deq_slot_attn_unified_clean.wgsl`.
+- A separate GPU stage cannot observe each token's `h_prev` before its DEQ solve without either splitting the monolithic forward pass or moving part of the token loop out of the shader.
+
+Implemented V0 probe:
+- Writes a separate transition memory after the solve from `H_next` and `S_in`.
+- Reads the transition memory after solve and before pooling.
+- Publishes the retrieved hint through the existing `AssocReadBuf` pooling path when `AIDEEN_ASSOC_TRANSITION_MEMORY=1`.
+- Leaves default behavior off.
+
+This validates whether the stored object `state/input -> solved transition` is measurable and stable before the larger surgery required for true pre-solve conditioning.

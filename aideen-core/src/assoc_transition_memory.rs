@@ -29,6 +29,9 @@ pub enum TransitionValueSource {
 pub enum TransitionReadPoint {
     /// Read memory before the DEQ solve so the retrieval can condition the attractor search.
     BeforeSolve,
+    /// Probe/read after the solve and before pooling; useful to validate the memory object
+    /// before splitting the serial DEQ shader.
+    AfterSolveBeforePool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -56,6 +59,16 @@ impl AssocTransitionMemoryContract {
             write_point: TransitionWritePoint::AfterSolve,
         }
     }
+
+    pub fn latent_transition_probe_v0() -> Self {
+        Self {
+            object: AssocMemoryObject::LatentTransition,
+            key_source: TransitionKeySource::PrevStateAndInput,
+            value_source: TransitionValueSource::SolvedStateAndDelta,
+            read_point: TransitionReadPoint::AfterSolveBeforePool,
+            write_point: TransitionWritePoint::AfterSolve,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -68,6 +81,18 @@ mod tests {
 
         assert_eq!(contract.object, AssocMemoryObject::LatentTransition);
         assert_eq!(contract.read_point, TransitionReadPoint::BeforeSolve);
+        assert_eq!(contract.write_point, TransitionWritePoint::AfterSolve);
+    }
+
+    #[test]
+    fn latent_transition_probe_v0_marks_post_solve_read() {
+        let contract = AssocTransitionMemoryContract::latent_transition_probe_v0();
+
+        assert_eq!(contract.object, AssocMemoryObject::LatentTransition);
+        assert_eq!(
+            contract.read_point,
+            TransitionReadPoint::AfterSolveBeforePool
+        );
         assert_eq!(contract.write_point, TransitionWritePoint::AfterSolve);
     }
 }

@@ -60,6 +60,8 @@ pub struct RustDeqBridge {
     pub hist_v2_signal_cache_pipeline: wgpu::ComputePipeline,
     pub hist_v2_project_pipeline: wgpu::ComputePipeline,
     pub hist_v2_temporal_pipeline: wgpu::ComputePipeline,
+    pub assoc_transition_write_pipeline: wgpu::ComputePipeline,
+    pub assoc_transition_read_pipeline: wgpu::ComputePipeline,
     pub pool_pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub pool_bind_group_layout: wgpu::BindGroupLayout,
@@ -67,6 +69,8 @@ pub struct RustDeqBridge {
     pub update_bind_group: wgpu::BindGroup,
     pub solve_pool_bg1_layout: wgpu::BindGroupLayout,
     pub solve_pool_bg1: wgpu::BindGroup,
+    pub assoc_transition_bg: wgpu::BindGroup,
+    pub assoc_transition_enabled: bool,
     update_params_buf: wgpu::Buffer,
     update_grad_mat_buf: wgpu::Buffer,
     update_grad_vec_buf: wgpu::Buffer,
@@ -91,6 +95,8 @@ pub struct RustDeqBridge {
     pub assoc_persistent_buf: wgpu::Buffer,
     pub assoc_hist_buf: wgpu::Buffer,
     pub assoc_read_buf: wgpu::Buffer,
+    pub assoc_transition_buf: wgpu::Buffer,
+    pub assoc_transition_debug_buf: wgpu::Buffer,
     pub signal_cache_buf: wgpu::Buffer,
     pub h_hist_buf: wgpu::Buffer,
     pub hist_ctx_enabled: bool,
@@ -480,6 +486,12 @@ impl RustDeqBridge {
                 include_str!("shaders/slot_owner_prepass.wgsl").into(),
             ),
         });
+        let assoc_transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("AIDEEN Assoc Transition Memory Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/assoc_transition_memory.wgsl").into(),
+            ),
+        });
         let fpm_requested = std::env::var("AIDEEN_FPM")
             .ok()
             .map(|v| {
@@ -579,6 +591,101 @@ impl RustDeqBridge {
                     constants: &slot_coord_constants,
                     zero_initialize_workgroup_memory: true,
                 },
+                cache: None,
+            });
+        let assoc_transition_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Assoc Transition Memory BGL"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let assoc_transition_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Assoc Transition Memory PL"),
+            bind_group_layouts: &[&assoc_transition_bgl],
+            push_constant_ranges: &[],
+        });
+        let mut assoc_transition_constants = std::collections::HashMap::new();
+        assoc_cfg.insert_transition_constants(&mut assoc_transition_constants);
+        let assoc_transition_pipeline_options = wgpu::PipelineCompilationOptions {
+            constants: &assoc_transition_constants,
+            zero_initialize_workgroup_memory: true,
+        };
+        let assoc_transition_write_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Assoc Transition Write Pipeline"),
+                layout: Some(&assoc_transition_pl),
+                module: &assoc_transition_shader,
+                entry_point: Some("assoc_transition_write_main"),
+                compilation_options: assoc_transition_pipeline_options.clone(),
+                cache: None,
+            });
+        let assoc_transition_read_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Assoc Transition Read Pipeline"),
+                layout: Some(&assoc_transition_pl),
+                module: &assoc_transition_shader,
+                entry_point: Some("assoc_transition_read_main"),
+                compilation_options: assoc_transition_pipeline_options,
                 cache: None,
             });
         let hist_signal_cache_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -953,6 +1060,26 @@ impl RustDeqBridge {
         let assoc_read_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Assoc Read"),
             size: hnext_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Transition memory V0 is separate from the legacy Assoc buffer:
+        // per (batch, slot, bank): key[d] | value[d] | usage.
+        let assoc_transition_stride =
+            (assoc_banks as u64) * ((2u64 * d_model as u64 + 1u64) * 4u64);
+        let assoc_transition_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Assoc Transition Memory"),
+            size: (max_batch_size as u64) * (h_slots as u64) * assoc_transition_stride,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let assoc_transition_debug_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Assoc Transition Debug"),
+            size: (max_batch_size as u64) * (max_seq_len as u64) * (h_slots as u64) * 4u64 * 4u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -1367,6 +1494,36 @@ impl RustDeqBridge {
                 },
             ],
         });
+        let assoc_transition_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Assoc Transition Memory BG"),
+            layout: &assoc_transition_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: s_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: hnext_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: assoc_transition_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: assoc_read_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: assoc_transition_debug_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         Self {
             h_slots,
@@ -1375,6 +1532,8 @@ impl RustDeqBridge {
             hist_v2_signal_cache_pipeline,
             hist_v2_project_pipeline,
             hist_v2_temporal_pipeline,
+            assoc_transition_write_pipeline,
+            assoc_transition_read_pipeline,
             pool_pipeline,
             bind_group_layout,
             pool_bind_group_layout,
@@ -1382,6 +1541,8 @@ impl RustDeqBridge {
             update_bind_group,
             solve_pool_bg1_layout,
             solve_pool_bg1,
+            assoc_transition_bg,
+            assoc_transition_enabled: assoc_cfg.transition_memory,
             update_params_buf,
             update_grad_mat_buf,
             update_grad_vec_buf,
@@ -1404,6 +1565,8 @@ impl RustDeqBridge {
             assoc_persistent_buf,
             assoc_hist_buf,
             assoc_read_buf,
+            assoc_transition_buf,
+            assoc_transition_debug_buf,
             signal_cache_buf,
             h_hist_buf,
             hist_ctx_enabled,
@@ -1915,6 +2078,7 @@ impl RustDeqBridge {
                 cpass.dispatch_workgroups(shape.batch_size.max(1), shape.h_slots.max(1), 1);
             }
         }
+        self.encode_assoc_transition_passes(&mut encoder, shape);
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("DEQ Forward Pool Pass"),
@@ -1946,6 +2110,43 @@ impl RustDeqBridge {
             }
         }
         encoder
+    }
+
+    fn encode_assoc_transition_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        shape: &DeqComputeShape,
+    ) {
+        if !self.assoc_transition_enabled {
+            return;
+        }
+        let token_groups = shape.batch_size.max(1) * shape.token_count.max(1);
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Assoc Transition Write Pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.assoc_transition_write_pipeline);
+            cpass.set_bind_group(0, &self.assoc_transition_bg, &[]);
+            cpass.dispatch_workgroups(
+                shape.d_model.div_ceil(256).max(1),
+                shape.h_slots.max(1),
+                token_groups.max(1),
+            );
+        }
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Assoc Transition Read Pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.assoc_transition_read_pipeline);
+            cpass.set_bind_group(0, &self.assoc_transition_bg, &[]);
+            cpass.dispatch_workgroups(
+                shape.d_model.div_ceil(256).max(1),
+                shape.h_slots.max(1),
+                token_groups.max(1),
+            );
+        }
     }
 
     pub fn run_forward_gpu_only(

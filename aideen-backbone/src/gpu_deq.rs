@@ -2942,6 +2942,8 @@ impl GpuDeqBackend {
         encoder.clear_buffer(&self.bridge.mstate_buf, 0, None);
         encoder.clear_buffer(&self.bridge.prev_hstar_buf, 0, None);
         encoder.clear_buffer(&self.bridge.assoc_hist_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.assoc_transition_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.assoc_transition_debug_buf, 0, None);
         // FPM/H_hist uses the same buffer (binding 11) as persistent slow memory.
         // Must reset on document boundaries — otherwise slow memory leaks across epoch boundaries.
         encoder.clear_buffer(&self.bridge.h_hist_buf, 0, None);
@@ -3206,6 +3208,8 @@ impl GpuDeqBackend {
         encoder.clear_buffer(&self.bridge.scratch_buf, 0, None);
         encoder.clear_buffer(&self.bridge.prev_hstar_buf, 0, None);
         encoder.clear_buffer(&self.tbptt_carry_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.assoc_transition_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.assoc_transition_debug_buf, 0, None);
         // NOTE: assoc_persistent_buf is intentionally NOT cleared here.
         // It acts as the durable inter-segment carry for the associative path.
         // It is only cleared in reset_state() when crossing document boundaries.
@@ -3241,6 +3245,8 @@ impl GpuDeqBackend {
         encoder.clear_buffer(&self.bridge.hist_ctx_buf, 0, None);
         encoder.clear_buffer(&self.bridge.prev_hstar_buf, 0, None);
         encoder.clear_buffer(&self.bridge.assoc_hist_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.assoc_transition_buf, 0, None);
+        encoder.clear_buffer(&self.bridge.assoc_transition_debug_buf, 0, None);
         encoder.clear_buffer(&self.tbptt_carry_buf, 0, None);
         self.queue.submit(Some(encoder.finish()));
         // Clear Assoc_local for the next segment. Assoc_persistent is intentionally
@@ -5655,6 +5661,16 @@ impl GpuDeqBackend {
     pub fn read_assoc_state(&self) -> Vec<f32> {
         let n_floats = (self.bridge.assoc_buf.size() / 4) as usize;
         self.read_storage_buffer(&self.bridge.assoc_buf, n_floats, "AssocBuf Readback")
+    }
+
+    pub fn read_assoc_transition_debug_seq(&self, seq_len: u32) -> Vec<f32> {
+        let requested = seq_len as usize * self.config.h_slots * 4;
+        let n_floats = requested.min((self.bridge.assoc_transition_debug_buf.size() / 4) as usize);
+        self.read_storage_buffer(
+            &self.bridge.assoc_transition_debug_buf,
+            n_floats,
+            "AssocTransitionDebug Readback",
+        )
     }
 
     // TEMPORARY ASSOCIATIVE DIAGNOSTIC: read direct associative read context per token/slot.

@@ -30,6 +30,9 @@ pub struct AssocMemoryShaderConfig {
     pub oracle_force_write: bool,
     pub oracle_prefix_pairs: u32,
     pub persistent: bool,
+    pub transition_memory: bool,
+    pub transition_read_mix: f64,
+    pub transition_write_mass: f64,
 }
 
 impl AssocMemoryShaderConfig {
@@ -70,7 +73,27 @@ impl AssocMemoryShaderConfig {
             )
             .min(32),
             persistent: env_bool("AIDEEN_ASSOC_PERSISTENT", false),
+            transition_memory: env_bool("AIDEEN_ASSOC_TRANSITION_MEMORY", false),
+            transition_read_mix: env_f64("AIDEEN_ASSOC_TRANSITION_READ_MIX", 1.0).clamp(0.0, 8.0),
+            transition_write_mass: env_f64("AIDEEN_ASSOC_TRANSITION_WRITE_MASS", 0.25)
+                .clamp(0.0, 1.0),
         }
+    }
+
+    pub fn insert_transition_constants(&self, constants: &mut HashMap<String, f64>) {
+        constants.insert("ASSOC_TRANSITION_BANKS".to_string(), self.banks as f64);
+        constants.insert(
+            "ENABLE_ASSOC_TRANSITION_MEMORY".to_string(),
+            as_f64(self.transition_memory),
+        );
+        constants.insert(
+            "ASSOC_TRANSITION_READ_MIX".to_string(),
+            self.transition_read_mix,
+        );
+        constants.insert(
+            "ASSOC_TRANSITION_WRITE_MASS".to_string(),
+            self.transition_write_mass,
+        );
     }
 
     pub fn insert_slot_coord_constants(&self, constants: &mut HashMap<String, f64>) {
