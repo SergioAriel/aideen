@@ -123,6 +123,9 @@ pub struct ModelBlockOutput {
     pub x: Tensor3,
     pub memory: Tensor3,
     pub z_star: Tensor3,
+    pub solve_x: Tensor3,
+    pub solve_memory: Tensor3,
+    pub solve_z: Tensor3,
     pub deq_iterations: usize,
     pub deq_residual: f32,
     pub fast_gate_mean: f32,
@@ -133,6 +136,7 @@ pub struct ModelBlockOutput {
 
 #[derive(Clone, Debug)]
 pub struct BlockTrainConfig {
+    pub field_mode: DeqFieldMode,
     pub use_memory: bool,
     pub use_fpm_memory: bool,
     pub train_decoder: bool,
@@ -161,6 +165,7 @@ pub struct BlockTrainConfig {
 impl Default for BlockTrainConfig {
     fn default() -> Self {
         Self {
+            field_mode: DeqFieldMode::Block,
             use_memory: false,
             use_fpm_memory: false,
             train_decoder: true,
@@ -184,6 +189,28 @@ impl Default for BlockTrainConfig {
             fpm_consolidate_every: 2,
             value_mode: FastValueMode::DeltaH,
             consolidate_fpm: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeqFieldMode {
+    Block,
+    Slots,
+}
+
+impl DeqFieldMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "slot" | "slots" => Self::Slots,
+            _ => Self::Block,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Slots => "slots",
         }
     }
 }
@@ -1290,6 +1317,7 @@ pub struct BlockDeqModel {
     pub deq: BlockDeq,
     pub state_update: RecurrentStateUpdate,
     pub decoder: Decoder,
+    pub slot_count: usize,
 }
 
 impl BlockDeqModel {
@@ -1303,6 +1331,7 @@ impl BlockDeqModel {
             deq: BlockDeq::new(config.d_r, config.max_deq_iters, config.deq_epsilon),
             state_update: RecurrentStateUpdate::new(),
             decoder: Decoder::new(config.vocab_size, config.d_r),
+            slot_count: config.h_slots.max(1),
         }
     }
 
@@ -1331,6 +1360,7 @@ impl BlockDeqModel {
             batch,
             block_len,
             h_prev,
+            DeqFieldMode::Block,
             use_memory,
             false,
             write_memory,
@@ -1355,6 +1385,7 @@ impl BlockDeqModel {
             batch,
             block_len,
             h_prev,
+            DeqFieldMode::Block,
             use_fast_memory,
             use_fpm_memory,
             write_memory,
@@ -1370,6 +1401,7 @@ impl BlockDeqModel {
         batch: usize,
         block_len: usize,
         h_prev: &Tensor2,
+        field_mode: DeqFieldMode,
         use_fast_memory: bool,
         use_fpm_memory: bool,
         write_memory: bool,
@@ -1398,14 +1430,45 @@ impl BlockDeqModel {
             )
         };
         let memory = self.fusion.forward(&x, h_prev, &r_fast, &r_fpm);
-        let deq_out = self.deq.solve(&x, h_prev, &memory);
-        let logits = self.decoder.forward(&deq_out.z_star);
-        let summary = deq_out.z_star.last_position();
+        let (solve_x, solve_memory, solve_z, z_star, summary, deq_iterations, deq_residual) =
+            match field_mode {
+                DeqFieldMode::Block => {
+                    let deq_out = self.deq.solve(&x, h_prev, &memory);
+                    let summary = deq_out.z_star.last_position();
+                    (
+                        x.clone(),
+                        memory.clone(),
+                        deq_out.z_star.clone(),
+                        deq_out.z_star,
+                        summary,
+                        deq_out.iterations,
+                        deq_out.residual,
+                    )
+                }
+                DeqFieldMode::Slots => {
+                    let slot_x = project_tokens_to_slots(&x, &memory, h_prev, self.slot_count);
+                    let slot_memory =
+                        project_tokens_to_slots(&memory, &memory, h_prev, self.slot_count);
+                    let deq_out = self.deq.solve(&slot_x, h_prev, &slot_memory);
+                    let token_z = cross_read_tokens_from_slots(&x, &deq_out.z_star);
+                    let summary = mean_positions(&deq_out.z_star);
+                    (
+                        slot_x,
+                        slot_memory,
+                        deq_out.z_star,
+                        token_z,
+                        summary,
+                        deq_out.iterations,
+                        deq_out.residual,
+                    )
+                }
+            };
+        let logits = self.decoder.forward(&z_star);
         let h_curr = self.state_update.forward(h_prev, &summary);
         if write_memory {
-            let (keys, values) =
-                self.memory_projection
-                    .project_entries(&x, h_prev, &deq_out.z_star, &h_curr);
+            let (keys, values) = self
+                .memory_projection
+                .project_entries(&x, h_prev, &z_star, &h_curr);
             self.fast_memory
                 .write_projected_entries(keys, values, 0.0, 0.0, step);
         }
@@ -1414,9 +1477,12 @@ impl BlockDeqModel {
             h_curr,
             x,
             memory,
-            z_star: deq_out.z_star,
-            deq_iterations: deq_out.iterations,
-            deq_residual: deq_out.residual,
+            z_star,
+            solve_x,
+            solve_memory,
+            solve_z,
+            deq_iterations,
+            deq_residual,
             fast_gate_mean: self.fusion.last_fast_gate_mean,
             fpm_gate_mean: self.fusion.last_fpm_gate_mean,
             fast_retrieval_similarity: fast_retrieval.mean_similarity,
@@ -1458,7 +1524,19 @@ impl BlockDeqModel {
         let targets = next_token_targets(tokens, self.decoder.vocab_size);
         let any_memory_enabled = train.use_memory || train.use_fpm_memory;
         let ablated_without_memory = if any_memory_enabled {
-            Some(self.forward_block_with_options(tokens, batch, block_len, h_prev, false, false))
+            Some(self.forward_block_with_options_at_step(
+                tokens,
+                batch,
+                block_len,
+                h_prev,
+                train.field_mode,
+                false,
+                false,
+                false,
+                train.memory_retrieval_top_k,
+                train.memory_retrieval_min_cosine,
+                step,
+            ))
         } else {
             None
         };
@@ -1471,6 +1549,7 @@ impl BlockDeqModel {
             batch,
             block_len,
             h_prev,
+            train.field_mode,
             train.use_memory,
             train.use_fpm_memory,
             false,
@@ -1493,10 +1572,10 @@ impl BlockDeqModel {
         };
         let deq_residual_loss = if train.train_deq_transition {
             self.deq.train_transition_residual(
-                &out.x,
+                &out.solve_x,
                 h_prev,
-                &out.memory,
-                &out.z_star,
+                &out.solve_memory,
+                &out.solve_z,
                 train.deq_lr,
             )
         } else {
@@ -1677,6 +1756,89 @@ fn init_z(x: &Tensor3, h_prev: &Tensor2, memory: &Tensor3) -> Tensor3 {
     Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
         (x.get(bi, ti, di) + h_prev.get(bi, di) + memory.get(bi, ti, di)).tanh()
     })
+}
+
+fn project_tokens_to_slots(
+    x: &Tensor3,
+    memory: &Tensor3,
+    h_prev: &Tensor2,
+    slot_count: usize,
+) -> Tensor3 {
+    let slots = slot_count.max(1);
+    Tensor3::from_fn(x.b, slots, x.d, |bi, si, di| {
+        let mut acc = 0.0;
+        let mut norm = 0.0;
+        for ti in 0..x.k {
+            let w = slot_kernel_weight(ti, si, x.k, slots);
+            acc += w * (0.65 * x.get(bi, ti, di) + 0.35 * memory.get(bi, ti, di));
+            norm += w;
+        }
+        let pooled = acc / norm.max(1.0e-6);
+        (pooled + 0.25 * h_prev.get(bi, di)).tanh()
+    })
+}
+
+fn cross_read_tokens_from_slots(x: &Tensor3, slots: &Tensor3) -> Tensor3 {
+    Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
+        let mut weight_sum = 0.0;
+        let mut acc = 0.0;
+        for si in 0..slots.k {
+            let sim = cosine_token_slot(x, slots, bi, ti, si).max(0.0);
+            let pos = slot_kernel_weight(ti, si, x.k, slots.k);
+            let w = sim + 0.25 * pos + 1.0e-3;
+            acc += w * slots.get(bi, si, di);
+            weight_sum += w;
+        }
+        0.35 * x.get(bi, ti, di) + 0.65 * (acc / weight_sum.max(1.0e-6))
+    })
+}
+
+fn mean_positions(t: &Tensor3) -> Tensor2 {
+    let mut out = Tensor2::zeros(t.b, t.d);
+    for bi in 0..t.b {
+        for di in 0..t.d {
+            let mut acc = 0.0;
+            for pi in 0..t.k {
+                acc += t.get(bi, pi, di);
+            }
+            out.set(bi, di, acc / t.k.max(1) as f32);
+        }
+    }
+    out
+}
+
+fn slot_kernel_weight(
+    token_idx: usize,
+    slot_idx: usize,
+    token_count: usize,
+    slot_count: usize,
+) -> f32 {
+    if token_count <= 1 || slot_count <= 1 {
+        return 1.0;
+    }
+    let token_pos = token_idx as f32 / (token_count - 1) as f32;
+    let slot_pos = slot_idx as f32 / (slot_count - 1) as f32;
+    1.0 / (1.0 + (token_pos - slot_pos).abs() * token_count as f32)
+}
+
+fn cosine_token_slot(
+    x: &Tensor3,
+    slots: &Tensor3,
+    b: usize,
+    token_idx: usize,
+    slot_idx: usize,
+) -> f32 {
+    let mut dot = 0.0;
+    let mut nx = 0.0;
+    let mut ns = 0.0;
+    for di in 0..x.d {
+        let xv = x.get(b, token_idx, di);
+        let sv = slots.get(b, slot_idx, di);
+        dot += xv * sv;
+        nx += xv * xv;
+        ns += sv * sv;
+    }
+    dot / (nx * ns).sqrt().max(1.0e-6)
 }
 
 fn retrieve_latent_bank(
@@ -1973,6 +2135,27 @@ mod tests {
 
         assert!((values[0][0] - 0.3).abs() < 1.0e-6);
         assert!((values[0][1] - 0.4).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn slots_mode_returns_token_shaped_logits_and_state() {
+        let mut config = small_config();
+        config.h_slots = 3;
+        let mut model = BlockDeqModel::new(&config, 64, 8);
+        let h_prev = Tensor2::zeros(1, config.d_r);
+        let train = BlockTrainConfig {
+            field_mode: DeqFieldMode::Slots,
+            use_memory: true,
+            memory_warmup_writes: 1,
+            ..BlockTrainConfig::default()
+        };
+
+        let out = model.train_block_step(&[1, 2, 3, 4], 1, 4, &h_prev, 0, &train);
+
+        assert_eq!((out.h_curr.b, out.h_curr.d), (1, config.d_r));
+        assert!(out.metrics.loss_pre.is_finite());
+        assert!(out.metrics.deq_residual.is_finite());
+        assert_eq!(model.slot_count, 3);
     }
 
     #[test]

@@ -22,6 +22,11 @@ Z* = f_theta(Z*, X_block, h_prev, memory)
 
 `h_curr` is recurrent between blocks, not between tokens.
 
+The experimental path now supports two field modes:
+
+- `block`: solve directly over `[B, K, D]`
+- `slots`: project `[B, K, D] -> [B, S, D]`, solve over slots, then cross-read back to tokens
+
 ## Implemented Scaffold
 
 Rust module:

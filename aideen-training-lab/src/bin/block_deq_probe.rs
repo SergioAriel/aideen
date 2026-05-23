@@ -1,10 +1,16 @@
-use aideen_backbone::block_deq_model::{BlockDeqModel, BlockTrainConfig, FastValueMode, Tensor2};
+use aideen_backbone::block_deq_model::{
+    BlockDeqModel, BlockTrainConfig, DeqFieldMode, FastValueMode, Tensor2,
+};
 use aideen_core::state::ArchitectureConfig;
 
 fn main() {
     let batch = env_usize("AIDEEN_BLOCK_DEQ_BATCH", 2);
     let block_len = env_usize("AIDEEN_BLOCK_DEQ_K", 8);
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 4);
+    let field_mode = std::env::var("AIDEEN_BLOCK_DEQ_MODE")
+        .ok()
+        .map(|v| DeqFieldMode::parse(&v))
+        .unwrap_or(DeqFieldMode::Block);
     let use_memory = env_bool("AIDEEN_BLOCK_DEQ_MEMORY", false);
     let use_fpm_memory = env_bool("AIDEEN_BLOCK_DEQ_FPM", false);
     let train_decoder = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DECODER", true);
@@ -41,10 +47,12 @@ fn main() {
         ..ArchitectureConfig::default()
     };
     config.h_slots = 1;
+    config.h_slots = env_usize("AIDEEN_BLOCK_DEQ_SLOTS", config.h_slots.max(1));
 
     let mut model = BlockDeqModel::new(&config, 512, 32);
     let mut h_curr = Tensor2::zeros(batch, config.d_r);
     let train_config = BlockTrainConfig {
+        field_mode,
         use_memory,
         use_fpm_memory,
         train_decoder,
@@ -73,7 +81,9 @@ fn main() {
     let mut total_tokens = 0usize;
 
     println!(
-        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} fast_memory={} fpm_memory={} value_mode={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} mem_top_k={} mem_min_cosine={} fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={}",
+        "block_deq_probe mode={} slots={} batch={} block_len={} d={} vocab={} steps={} fast_memory={} fpm_memory={} value_mode={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} mem_top_k={} mem_min_cosine={} fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={}",
+        field_mode.label(),
+        config.h_slots,
         batch,
         block_len,
         config.d_r,
