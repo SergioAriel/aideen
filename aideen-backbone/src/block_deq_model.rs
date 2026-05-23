@@ -143,6 +143,10 @@ pub struct BlockTrainConfig {
     pub gate_lr: f32,
     pub memory_warmup_writes: usize,
     pub memory_write_min_utility: f32,
+    pub fpm_min_usage: f32,
+    pub fpm_min_utility: f32,
+    pub fpm_min_stability: f32,
+    pub fpm_consolidate_every: usize,
     pub consolidate_fpm: bool,
 }
 
@@ -161,6 +165,10 @@ impl Default for BlockTrainConfig {
             gate_lr: 0.2,
             memory_warmup_writes: 1,
             memory_write_min_utility: 0.0,
+            fpm_min_usage: 1.0,
+            fpm_min_utility: 1.0e-6,
+            fpm_min_stability: 0.0,
+            fpm_consolidate_every: 2,
             consolidate_fpm: true,
         }
     }
@@ -175,6 +183,12 @@ pub struct BlockTrainMetrics {
     pub memory_written: bool,
     pub fast_entries: usize,
     pub fpm_prototypes: usize,
+    pub fast_usage_mean: f32,
+    pub fast_utility_mean: f32,
+    pub fast_key_similarity_mean: f32,
+    pub fpm_usage_mean: f32,
+    pub fpm_stability_mean: f32,
+    pub transition_consistency_loss: f32,
     pub fast_gate_bias: f32,
     pub fpm_gate_bias: f32,
     pub deq_iterations: usize,
@@ -256,8 +270,19 @@ impl TokenEmbedding {
 pub struct FastAssociativeMemory {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
+    meta: Vec<FastMemoryMeta>,
     max_entries: usize,
     d_model: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FastMemoryMeta {
+    age: f32,
+    usage_count: f32,
+    last_used_step: usize,
+    surprise: f32,
+    loss_improvement: f32,
+    stability: f32,
 }
 
 impl FastAssociativeMemory {
@@ -265,6 +290,7 @@ impl FastAssociativeMemory {
         Self {
             keys: Vec::new(),
             values: Vec::new(),
+            meta: Vec::new(),
             max_entries,
             d_model,
         }
@@ -272,6 +298,18 @@ impl FastAssociativeMemory {
 
     pub fn retrieve(&self, query: &Tensor3) -> Tensor3 {
         retrieve_latent_bank(query, &self.keys, &self.values, self.d_model)
+    }
+
+    pub fn retrieve_and_touch(&mut self, query: &Tensor3, step: usize) -> Tensor3 {
+        let (out, used) =
+            retrieve_latent_bank_with_indices(query, &self.keys, &self.values, self.d_model);
+        for idx in used {
+            if let Some(meta) = self.meta.get_mut(idx) {
+                meta.usage_count += 1.0;
+                meta.last_used_step = step;
+            }
+        }
+        out
     }
 
     pub fn len(&self) -> usize {
@@ -289,6 +327,19 @@ impl FastAssociativeMemory {
         z_star: &Tensor3,
         h_curr: &Tensor2,
     ) {
+        self.write_from_block_with_score(x, h_prev, z_star, h_curr, 0.0, 0.0, 0);
+    }
+
+    pub fn write_from_block_with_score(
+        &mut self,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        z_star: &Tensor3,
+        h_curr: &Tensor2,
+        surprise: f32,
+        loss_improvement: f32,
+        step: usize,
+    ) {
         assert_eq!(x.b, z_star.b);
         assert_eq!(x.k, z_star.k);
         assert_eq!(x.d, z_star.d);
@@ -300,19 +351,101 @@ impl FastAssociativeMemory {
                     let hp = h_prev.get(bi, di);
                     let hc = h_curr.get(bi, di);
                     let z = z_star.get(bi, ti, di);
+                    let x_val = x.get(bi, ti, di);
                     key[di] = 0.5 * hp + 0.25 * x.get(bi, ti, di) + 0.25 * z;
-                    value[di] = 0.5 * z + 0.5 * (hc - hp);
+                    value[di] = 0.45 * z + 0.35 * (hc - hp) + 0.20 * (z - x_val);
                 }
-                self.keys.push(normalized(key));
-                self.values.push(normalized(value));
+                let key = normalized(key);
+                let value = normalized(value);
+                let stability = cosine(&key, &value).abs();
+                self.keys.push(key);
+                self.values.push(value);
+                self.meta.push(FastMemoryMeta {
+                    age: 0.0,
+                    usage_count: 1.0,
+                    last_used_step: step,
+                    surprise,
+                    loss_improvement,
+                    stability,
+                });
             }
         }
-        if self.keys.len() > self.max_entries {
-            let drop = self.keys.len() - self.max_entries;
-            self.keys.drain(0..drop);
-            self.values.drain(0..drop);
+        self.evict_to_capacity(step);
+    }
+
+    pub fn usage_mean(&self) -> f32 {
+        mean_by(&self.meta, |m| m.usage_count)
+    }
+
+    pub fn utility_mean(&self) -> f32 {
+        mean_by(&self.meta, |m| m.loss_improvement)
+    }
+
+    pub fn key_similarity_mean(&self) -> f32 {
+        if self.keys.len() < 2 {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for i in 0..self.keys.len() {
+            for j in (i + 1)..self.keys.len() {
+                sum += cosine(&self.keys[i], &self.keys[j]).abs();
+                n += 1;
+            }
+        }
+        sum / n.max(1) as f32
+    }
+
+    fn evict_to_capacity(&mut self, step: usize) {
+        while self.keys.len() > self.max_entries {
+            let Some((idx, _)) = self
+                .meta
+                .iter()
+                .enumerate()
+                .map(|(idx, meta)| (idx, self.importance(meta, step)))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            else {
+                break;
+            };
+            self.keys.remove(idx);
+            self.values.remove(idx);
+            self.meta.remove(idx);
         }
     }
+
+    fn importance(&self, meta: &FastMemoryMeta, step: usize) -> f32 {
+        let age = (step.saturating_sub(meta.last_used_step) as f32).max(meta.age);
+        0.45 * meta.usage_count
+            + 0.25 * meta.surprise
+            + 0.60 * meta.loss_improvement.max(0.0)
+            + 0.20 * meta.stability
+            - 0.05 * age
+    }
+
+    fn useful_entries(
+        &self,
+        min_usage: f32,
+        min_utility: f32,
+        min_stability: f32,
+    ) -> impl Iterator<Item = (&Vec<f32>, &Vec<f32>, &FastMemoryMeta)> {
+        self.keys
+            .iter()
+            .zip(self.values.iter())
+            .zip(self.meta.iter())
+            .filter_map(move |((key, value), meta)| {
+                (meta.usage_count >= min_usage
+                    && meta.loss_improvement >= min_utility
+                    && meta.stability >= min_stability)
+                    .then_some((key, value, meta))
+            })
+    }
+}
+
+fn mean_by<T>(items: &[T], f: impl Fn(&T) -> f32) -> f32 {
+    if items.is_empty() {
+        return 0.0;
+    }
+    items.iter().map(f).sum::<f32>() / items.len() as f32
 }
 
 #[derive(Clone, Debug)]
@@ -350,17 +483,28 @@ impl SlowFpmMemory {
     }
 
     pub fn consolidate_from_fast(&mut self, fast: &FastAssociativeMemory) {
-        for (key, value) in fast.keys.iter().zip(fast.values.iter()) {
+        self.consolidate_from_fast_filtered(fast, 0.0, f32::NEG_INFINITY, 0.0);
+    }
+
+    pub fn consolidate_from_fast_filtered(
+        &mut self,
+        fast: &FastAssociativeMemory,
+        min_usage: f32,
+        min_utility: f32,
+        min_stability: f32,
+    ) {
+        for (key, value, meta) in fast.useful_entries(min_usage, min_utility, min_stability) {
             if self.proto_keys.len() < self.max_prototypes {
                 self.proto_keys.push(key.clone());
                 self.proto_values.push(value.clone());
-                self.usage.push(1.0);
-                self.stability.push(1.0);
+                self.usage.push(meta.usage_count.max(1.0));
+                self.stability.push(meta.stability);
                 continue;
             }
             if let Some((idx, _)) = best_cosine(key, &self.proto_keys) {
-                self.usage[idx] += 1.0;
+                self.usage[idx] += meta.usage_count.max(1.0);
                 let alpha = 1.0 / self.usage[idx].max(1.0);
+                let old_value = self.proto_values[idx].clone();
                 for d in 0..self.d_model {
                     self.proto_keys[idx][d] =
                         (1.0 - alpha) * self.proto_keys[idx][d] + alpha * key[d];
@@ -370,9 +514,23 @@ impl SlowFpmMemory {
                 self.proto_keys[idx] = normalized(std::mem::take(&mut self.proto_keys[idx]));
                 self.proto_values[idx] = normalized(std::mem::take(&mut self.proto_values[idx]));
                 self.stability[idx] =
-                    self.stability[idx].max(cosine(value, &self.proto_values[idx]));
+                    0.5 * self.stability[idx] + 0.5 * cosine(value, &old_value).abs();
             }
         }
+    }
+
+    pub fn usage_mean(&self) -> f32 {
+        if self.usage.is_empty() {
+            return 0.0;
+        }
+        self.usage.iter().sum::<f32>() / self.usage.len() as f32
+    }
+
+    pub fn stability_mean(&self) -> f32 {
+        if self.stability.is_empty() {
+            return 0.0;
+        }
+        self.stability.iter().sum::<f32>() / self.stability.len() as f32
     }
 }
 
@@ -879,11 +1037,32 @@ impl BlockDeqModel {
         use_memory: bool,
         write_memory: bool,
     ) -> ModelBlockOutput {
+        self.forward_block_with_options_at_step(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            use_memory,
+            write_memory,
+            0,
+        )
+    }
+
+    fn forward_block_with_options_at_step(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        use_memory: bool,
+        write_memory: bool,
+        step: usize,
+    ) -> ModelBlockOutput {
         assert_eq!(h_prev.b, batch);
         let x = self.embed.forward(tokens, batch, block_len);
         let q = make_memory_query(&x, h_prev);
         let r_fast = if use_memory {
-            self.fast_memory.retrieve(&q)
+            self.fast_memory.retrieve_and_touch(&q, step)
         } else {
             Tensor3::zeros(batch, block_len, x.d)
         };
@@ -954,13 +1133,14 @@ impl BlockDeqModel {
             None
         };
 
-        let out = self.forward_block_with_options(
+        let out = self.forward_block_with_options_at_step(
             tokens,
             batch,
             block_len,
             h_prev,
             train.use_memory,
             false,
+            step,
         );
         let loss_pre = block_cross_entropy_loss(&out.logits, &targets);
         let memory_utility = loss_without_memory
@@ -990,8 +1170,15 @@ impl BlockDeqModel {
             && (step < train.memory_warmup_writes
                 || memory_utility >= train.memory_write_min_utility);
         if memory_written {
-            self.fast_memory
-                .write_from_block(&out.x, h_prev, &out.z_star, &out.h_curr);
+            self.fast_memory.write_from_block_with_score(
+                &out.x,
+                h_prev,
+                &out.z_star,
+                &out.h_curr,
+                loss_pre,
+                memory_utility,
+                step,
+            );
         }
         if train.use_memory {
             self.train_memory_gates_from_utility(memory_utility, train.gate_lr);
@@ -1009,8 +1196,18 @@ impl BlockDeqModel {
         } else {
             0.0
         };
-        if memory_written && train.consolidate_fpm && step % 2 == 1 {
-            self.fpm.consolidate_from_fast(&self.fast_memory);
+        let should_consolidate = train.consolidate_fpm
+            && train.use_memory
+            && train.fpm_consolidate_every > 0
+            && step > 0
+            && step % train.fpm_consolidate_every == 0;
+        if should_consolidate {
+            self.fpm.consolidate_from_fast_filtered(
+                &self.fast_memory,
+                train.fpm_min_usage,
+                train.fpm_min_utility,
+                train.fpm_min_stability,
+            );
         }
         let post_logits = self.decoder.forward(&out.z_star);
         let loss_post = block_cross_entropy_loss(&post_logits, &targets);
@@ -1023,6 +1220,16 @@ impl BlockDeqModel {
             memory_written,
             fast_entries: self.fast_memory.len(),
             fpm_prototypes: self.fpm.len(),
+            fast_usage_mean: self.fast_memory.usage_mean(),
+            fast_utility_mean: self.fast_memory.utility_mean(),
+            fast_key_similarity_mean: self.fast_memory.key_similarity_mean(),
+            fpm_usage_mean: self.fpm.usage_mean(),
+            fpm_stability_mean: self.fpm.stability_mean(),
+            transition_consistency_loss: transition_consistency_loss(
+                &out.memory,
+                h_prev,
+                &out.h_curr,
+            ),
             fast_gate_bias,
             fpm_gate_bias,
             deq_iterations: out.deq_iterations,
@@ -1087,6 +1294,26 @@ pub fn tensor3_rms(t: &Tensor3) -> f32 {
     (ss / t.data.len().max(1) as f32).sqrt()
 }
 
+fn transition_consistency_loss(memory: &Tensor3, h_prev: &Tensor2, h_curr: &Tensor2) -> f32 {
+    assert_eq!(memory.b, h_prev.b);
+    assert_eq!(h_prev.b, h_curr.b);
+    assert_eq!(memory.d, h_prev.d);
+    assert_eq!(h_prev.d, h_curr.d);
+    let mut ss = 0.0;
+    let mut n = 0usize;
+    for bi in 0..memory.b {
+        for ti in 0..memory.k {
+            for di in 0..memory.d {
+                let expected_delta = h_curr.get(bi, di) - h_prev.get(bi, di);
+                let diff = memory.get(bi, ti, di) - expected_delta;
+                ss += diff * diff;
+                n += 1;
+            }
+        }
+    }
+    ss / n.max(1) as f32
+}
+
 fn make_memory_query(x: &Tensor3, h_prev: &Tensor2) -> Tensor3 {
     Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
         0.5 * x.get(bi, ti, di) + 0.5 * h_prev.get(bi, di)
@@ -1105,17 +1332,34 @@ fn retrieve_latent_bank(
     values: &[Vec<f32>],
     d_model: usize,
 ) -> Tensor3 {
+    retrieve_latent_bank_with_indices(query, keys, values, d_model).0
+}
+
+fn retrieve_latent_bank_with_indices(
+    query: &Tensor3,
+    keys: &[Vec<f32>],
+    values: &[Vec<f32>],
+    d_model: usize,
+) -> (Tensor3, Vec<usize>) {
     if keys.is_empty() {
-        return Tensor3::zeros(query.b, query.k, query.d);
+        return (Tensor3::zeros(query.b, query.k, query.d), Vec::new());
     }
-    Tensor3::from_fn(query.b, query.k, query.d, |bi, ti, di| {
-        let mut q = vec![0.0; d_model];
-        for (d, qd) in q.iter_mut().enumerate().take(d_model) {
-            *qd = query.get(bi, ti, d);
+    let mut out = Tensor3::zeros(query.b, query.k, query.d);
+    let mut used = Vec::with_capacity(query.b * query.k);
+    for bi in 0..query.b {
+        for ti in 0..query.k {
+            let mut q = vec![0.0; d_model];
+            for (d, qd) in q.iter_mut().enumerate().take(d_model) {
+                *qd = query.get(bi, ti, d);
+            }
+            let idx = best_cosine(&q, keys).map(|(idx, _)| idx).unwrap_or(0);
+            used.push(idx);
+            for di in 0..query.d {
+                out.set(bi, ti, di, values[idx][di]);
+            }
         }
-        let idx = best_cosine(&q, keys).map(|(idx, _)| idx).unwrap_or(0);
-        values[idx][di]
-    })
+    }
+    (out, used)
 }
 
 fn best_cosine(query: &[f32], keys: &[Vec<f32>]) -> Option<(usize, f32)> {
@@ -1206,6 +1450,48 @@ mod tests {
 
         assert_ne!(without_memory.memory.data, with_memory.memory.data);
         assert_eq!(model.fast_memory.len(), 4);
+    }
+
+    #[test]
+    fn fast_memory_eviction_keeps_higher_importance_entries() {
+        let mut fast = FastAssociativeMemory::new(2, 2);
+        let x = Tensor3::from_fn(1, 1, 2, |_, _, d| if d == 0 { 1.0 } else { 0.0 });
+        let z = Tensor3::from_fn(1, 1, 2, |_, _, d| if d == 0 { 0.9 } else { 0.1 });
+        let h_prev = Tensor2::zeros(1, 2);
+        let h_curr = Tensor2 {
+            b: 1,
+            d: 2,
+            data: vec![0.2, 0.0],
+        };
+
+        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, -1.0, 0);
+        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, 0.5, 1);
+        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, 0.4, 2);
+
+        assert_eq!(fast.len(), 2);
+        assert!(fast.utility_mean() > 0.0);
+    }
+
+    #[test]
+    fn fpm_consolidation_filters_unhelpful_fast_traces() {
+        let mut fast = FastAssociativeMemory::new(8, 2);
+        let x = Tensor3::from_fn(1, 1, 2, |_, _, d| if d == 0 { 1.0 } else { 0.0 });
+        let z = Tensor3::from_fn(1, 1, 2, |_, _, d| if d == 0 { 0.9 } else { 0.1 });
+        let h_prev = Tensor2::zeros(1, 2);
+        let h_curr = Tensor2 {
+            b: 1,
+            d: 2,
+            data: vec![0.2, 0.0],
+        };
+        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, -0.5, 0);
+
+        let mut fpm = SlowFpmMemory::new(4, 2);
+        fpm.consolidate_from_fast_filtered(&fast, 1.0, 1.0e-6, 0.0);
+        assert_eq!(fpm.len(), 0);
+
+        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, 0.5, 1);
+        fpm.consolidate_from_fast_filtered(&fast, 1.0, 1.0e-6, 0.0);
+        assert!(fpm.len() > 0);
     }
 
     #[test]

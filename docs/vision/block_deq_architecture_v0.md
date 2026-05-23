@@ -87,6 +87,19 @@ Memory reading and writing are separated:
 - `use_memory`: controls whether fast/FPM retrieval conditions the DEQ.
 - `write_memory`: controls whether the solved block writes transition traces.
 
+Fast memory entries now carry metadata:
+
+- `usage_count`
+- `last_used_step`
+- `surprise`
+- `loss_improvement`
+- `stability`
+- age-derived eviction cost
+
+Eviction is importance-based rather than FIFO. The score favors reused,
+surprising, useful, stable traces and penalizes age. This implements the chat
+requirement that fast memory should not just become a sequential cache.
+
 The probe can measure memory utility by comparing the same block with and
 without memory:
 
@@ -97,6 +110,28 @@ memory_utility = loss_without_memory - loss_with_memory
 Fast memory writes are utility-gated after a configurable warmup. Fusion gate
 biases receive utility feedback, so harmful memory closes the gate instead of
 remaining permanently injected.
+
+FPM consolidation is also filtered. It only consumes fast traces that pass:
+
+- minimum usage
+- minimum positive utility
+- minimum stability
+
+The probe logs:
+
+- `fast_usage`
+- `fast_util`
+- `key_sim`
+- `fpm_usage`
+- `fpm_stab`
+- `trans_cons`
+
+These correspond to the chat's failure checks:
+
+- if retrieval does not reduce loss, inspect whether K/V are wrong.
+- if FPM worsens behavior, inspect contamination.
+- if keys collapse, inspect `key_sim`.
+- if memory is not predicting useful transitions, inspect `trans_cons`.
 
 The training logic now lives in `BlockDeqModel::train_block_step`, not in the
 probe binary. The probe is only a thin executable around that API.
