@@ -134,8 +134,12 @@ pub struct BlockTrainConfig {
     pub use_memory: bool,
     pub train_decoder: bool,
     pub train_embedding: bool,
+    pub train_deq_transition: bool,
+    pub train_state_update: bool,
     pub decoder_lr: f32,
     pub embed_lr: f32,
+    pub deq_lr: f32,
+    pub state_lr: f32,
     pub gate_lr: f32,
     pub memory_warmup_writes: usize,
     pub memory_write_min_utility: f32,
@@ -148,8 +152,12 @@ impl Default for BlockTrainConfig {
             use_memory: false,
             train_decoder: true,
             train_embedding: true,
+            train_deq_transition: true,
+            train_state_update: true,
             decoder_lr: 0.25,
             embed_lr: 0.05,
+            deq_lr: 0.01,
+            state_lr: 0.05,
             gate_lr: 0.2,
             memory_warmup_writes: 1,
             memory_write_min_utility: 0.0,
@@ -176,6 +184,8 @@ pub struct BlockTrainMetrics {
     pub h_rms: f32,
     pub grad_z_rms: f32,
     pub embed_grad_rms: f32,
+    pub deq_residual_loss: f32,
+    pub state_update_loss: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -467,16 +477,44 @@ impl BlockDeq {
             residual,
         }
     }
+
+    pub fn train_transition_residual(
+        &mut self,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        memory: &Tensor3,
+        z_star: &Tensor3,
+        lr: f32,
+    ) -> f32 {
+        self.transition
+            .train_residual_fd(z_star, x, h_prev, memory, lr)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct DeqTransition {
     d_model: usize,
+    w_z: f32,
+    w_x: f32,
+    w_h: f32,
+    w_memory: f32,
+    w_local: f32,
+    w_mixed: f32,
+    w_neighbor: f32,
 }
 
 impl DeqTransition {
     pub fn new(d_model: usize) -> Self {
-        Self { d_model }
+        Self {
+            d_model,
+            w_z: 1.0,
+            w_x: 1.0,
+            w_h: 1.0,
+            w_memory: 1.0,
+            w_local: 0.55,
+            w_mixed: 0.35,
+            w_neighbor: 0.10,
+        }
     }
 
     pub fn forward(&self, z: &Tensor3, x: &Tensor3, h_prev: &Tensor2, memory: &Tensor3) -> Tensor3 {
@@ -487,7 +525,10 @@ impl DeqTransition {
             for ti in 0..z.k {
                 for di in 0..z.d {
                     let h = h_prev.get(bi, di);
-                    let input = z.get(bi, ti, di) + x.get(bi, ti, di) + h + memory.get(bi, ti, di);
+                    let input = self.w_z * z.get(bi, ti, di)
+                        + self.w_x * x.get(bi, ti, di)
+                        + self.w_h * h
+                        + self.w_memory * memory.get(bi, ti, di);
                     u.set(bi, ti, di, input);
                 }
             }
@@ -497,8 +538,69 @@ impl DeqTransition {
             let local = u.get(bi, ti, di);
             let m = mixed.get(bi, ti, di);
             let neighbor = mixed.get(bi, ti, (di + 1) % self.d_model);
-            rms_norm(0.55 * local + 0.35 * m + 0.10 * neighbor)
+            rms_norm(self.w_local * local + self.w_mixed * m + self.w_neighbor * neighbor)
         })
+    }
+
+    fn residual_loss(
+        &self,
+        z_star: &Tensor3,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        memory: &Tensor3,
+    ) -> f32 {
+        self.forward(z_star, x, h_prev, memory)
+            .residual_rms(z_star)
+            .powi(2)
+    }
+
+    fn train_residual_fd(
+        &mut self,
+        z_star: &Tensor3,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        memory: &Tensor3,
+        lr: f32,
+    ) -> f32 {
+        let base_loss = self.residual_loss(z_star, x, h_prev, memory);
+        let eps = 1.0e-3;
+        let base = self.params();
+        let mut grad = [0.0f32; 7];
+        for i in 0..grad.len() {
+            let mut plus = base;
+            plus[i] += eps;
+            self.set_params(plus);
+            let plus_loss = self.residual_loss(z_star, x, h_prev, memory);
+            grad[i] = (plus_loss - base_loss) / eps;
+        }
+        let mut next = base;
+        for i in 0..next.len() {
+            next[i] = (next[i] - lr * grad[i].clamp(-1.0, 1.0)).clamp(-2.0, 2.0);
+        }
+        self.set_params(next);
+        base_loss
+    }
+
+    fn params(&self) -> [f32; 7] {
+        [
+            self.w_z,
+            self.w_x,
+            self.w_h,
+            self.w_memory,
+            self.w_local,
+            self.w_mixed,
+            self.w_neighbor,
+        ]
+    }
+
+    fn set_params(&mut self, params: [f32; 7]) {
+        self.w_z = params[0];
+        self.w_x = params[1];
+        self.w_h = params[2];
+        self.w_memory = params[3];
+        self.w_local = params[4];
+        self.w_mixed = params[5];
+        self.w_neighbor = params[6];
     }
 }
 
@@ -522,9 +624,25 @@ impl CausalMixer {
 }
 
 #[derive(Clone, Debug)]
-pub struct RecurrentStateUpdate;
+pub struct RecurrentStateUpdate {
+    candidate_h: f32,
+    candidate_summary: f32,
+    gate_h: f32,
+    gate_summary: f32,
+    gate_bias: f32,
+}
 
 impl RecurrentStateUpdate {
+    pub fn new() -> Self {
+        Self {
+            candidate_h: 0.5,
+            candidate_summary: 0.5,
+            gate_h: 0.25,
+            gate_summary: 0.75,
+            gate_bias: 0.0,
+        }
+    }
+
     pub fn forward(&self, h_prev: &Tensor2, block_summary: &Tensor2) -> Tensor2 {
         assert_eq!(h_prev.b, block_summary.b);
         assert_eq!(h_prev.d, block_summary.d);
@@ -533,12 +651,69 @@ impl RecurrentStateUpdate {
             for di in 0..h_prev.d {
                 let hp = h_prev.get(bi, di);
                 let s = block_summary.get(bi, di);
-                let candidate = (0.5 * hp + 0.5 * s).tanh();
-                let gate = sigmoid(0.25 * hp + 0.75 * s);
+                let candidate = (self.candidate_h * hp + self.candidate_summary * s).tanh();
+                let gate = sigmoid(self.gate_bias + self.gate_h * hp + self.gate_summary * s);
                 out.set(bi, di, (1.0 - gate) * hp + gate * candidate);
             }
         }
         out
+    }
+
+    pub fn train_toward_summary(
+        &mut self,
+        h_prev: &Tensor2,
+        block_summary: &Tensor2,
+        lr: f32,
+    ) -> f32 {
+        let base_loss = self.summary_loss(h_prev, block_summary);
+        let eps = 1.0e-3;
+        let base = self.params();
+        let mut grad = [0.0f32; 5];
+        for i in 0..grad.len() {
+            let mut plus = base;
+            plus[i] += eps;
+            self.set_params(plus);
+            let plus_loss = self.summary_loss(h_prev, block_summary);
+            grad[i] = (plus_loss - base_loss) / eps;
+        }
+        let mut next = base;
+        for i in 0..next.len() {
+            next[i] = (next[i] - lr * grad[i].clamp(-1.0, 1.0)).clamp(-4.0, 4.0);
+        }
+        self.set_params(next);
+        base_loss
+    }
+
+    fn summary_loss(&self, h_prev: &Tensor2, block_summary: &Tensor2) -> f32 {
+        let h_curr = self.forward(h_prev, block_summary);
+        let ss = h_curr
+            .data
+            .iter()
+            .zip(block_summary.data.iter())
+            .map(|(h, s)| {
+                let diff = h - s;
+                diff * diff
+            })
+            .sum::<f32>();
+        ss / h_curr.data.len().max(1) as f32
+    }
+
+    fn params(&self) -> [f32; 5] {
+        [
+            self.candidate_h,
+            self.candidate_summary,
+            self.gate_h,
+            self.gate_summary,
+            self.gate_bias,
+        ]
+    }
+
+    fn set_params(&mut self, params: [f32; 5]) {
+        self.candidate_h = params[0];
+        self.candidate_summary = params[1];
+        self.gate_h = params[2];
+        self.gate_summary = params[3];
+        self.gate_bias = params[4];
     }
 }
 
@@ -679,7 +854,7 @@ impl BlockDeqModel {
             fpm: SlowFpmMemory::new(fpm_prototypes, config.d_r),
             fusion: MemoryFusion::new(),
             deq: BlockDeq::new(config.d_r, config.max_deq_iters, config.deq_epsilon),
-            state_update: RecurrentStateUpdate,
+            state_update: RecurrentStateUpdate::new(),
             decoder: Decoder::new(config.vocab_size, config.d_r),
         }
     }
@@ -791,6 +966,26 @@ impl BlockDeqModel {
         let memory_utility = loss_without_memory
             .map(|loss| loss - loss_pre)
             .unwrap_or(0.0);
+        let state_update_loss = if train.train_state_update {
+            self.state_update.train_toward_summary(
+                h_prev,
+                &out.z_star.last_position(),
+                train.state_lr,
+            )
+        } else {
+            0.0
+        };
+        let deq_residual_loss = if train.train_deq_transition {
+            self.deq.train_transition_residual(
+                &out.x,
+                h_prev,
+                &out.memory,
+                &out.z_star,
+                train.deq_lr,
+            )
+        } else {
+            0.0
+        };
         let memory_written = train.use_memory
             && (step < train.memory_warmup_writes
                 || memory_utility >= train.memory_write_min_utility);
@@ -839,6 +1034,8 @@ impl BlockDeqModel {
                 .as_ref()
                 .map_or(0.0, |out| tensor3_rms(&out.grad_z)),
             embed_grad_rms,
+            deq_residual_loss,
+            state_update_loss,
         };
         BlockTrainStepOutput {
             h_curr: out.h_curr,
@@ -1053,7 +1250,7 @@ mod tests {
 
     #[test]
     fn h_curr_updates_once_per_block_from_last_position() {
-        let update = RecurrentStateUpdate;
+        let update = RecurrentStateUpdate::new();
         let h_prev = Tensor2::zeros(1, 2);
         let z = Tensor3::from_fn(1, 4, 2, |_, k, d| (10 * k + d) as f32 * 0.01);
         let summary = z.last_position();
@@ -1061,6 +1258,36 @@ mod tests {
 
         assert_eq!(summary.get(0, 0), z.get(0, 3, 0));
         assert_ne!(h_curr.get(0, 0), 0.0);
+    }
+
+    #[test]
+    fn state_update_training_reduces_summary_loss() {
+        let mut update = RecurrentStateUpdate::new();
+        let h_prev = Tensor2::zeros(1, 3);
+        let summary = Tensor2 {
+            b: 1,
+            d: 3,
+            data: vec![0.4, -0.2, 0.1],
+        };
+        let before = update.summary_loss(&h_prev, &summary);
+        for _ in 0..20 {
+            update.train_toward_summary(&h_prev, &summary, 0.1);
+        }
+        let after = update.summary_loss(&h_prev, &summary);
+
+        assert!(after < before, "before={before} after={after}");
+    }
+
+    #[test]
+    fn deq_transition_residual_training_runs() {
+        let mut deq = BlockDeq::new(4, 4, 1.0e-4);
+        let x = Tensor3::from_fn(1, 3, 4, |_, k, d| (k + d) as f32 * 0.01);
+        let h_prev = Tensor2::zeros(1, 4);
+        let memory = Tensor3::zeros(1, 3, 4);
+        let solved = deq.solve(&x, &h_prev, &memory);
+        let loss = deq.train_transition_residual(&x, &h_prev, &memory, &solved.z_star, 0.01);
+
+        assert!(loss.is_finite());
     }
 
     #[test]

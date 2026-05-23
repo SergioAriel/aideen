@@ -8,8 +8,12 @@ fn main() {
     let use_memory = env_bool("AIDEEN_BLOCK_DEQ_MEMORY", false);
     let train_decoder = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DECODER", true);
     let train_embedding = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_EMBED", true);
+    let train_deq_transition = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DEQ", true);
+    let train_state_update = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_STATE", true);
     let decoder_lr = env_f32("AIDEEN_BLOCK_DEQ_DECODER_LR", 0.25);
     let embed_lr = env_f32("AIDEEN_BLOCK_DEQ_EMBED_LR", 0.05);
+    let deq_lr = env_f32("AIDEEN_BLOCK_DEQ_DEQ_LR", 0.01);
+    let state_lr = env_f32("AIDEEN_BLOCK_DEQ_STATE_LR", 0.05);
     let gate_lr = env_f32("AIDEEN_BLOCK_DEQ_GATE_LR", 0.2);
     let memory_warmup_writes = env_usize("AIDEEN_BLOCK_DEQ_MEMORY_WARMUP_WRITES", 1);
     let memory_write_min_utility = env_f32("AIDEEN_BLOCK_DEQ_MEMORY_WRITE_MIN_UTILITY", 0.0);
@@ -30,8 +34,12 @@ fn main() {
         use_memory,
         train_decoder,
         train_embedding,
+        train_deq_transition,
+        train_state_update,
         decoder_lr,
         embed_lr,
+        deq_lr,
+        state_lr,
         gate_lr,
         memory_warmup_writes,
         memory_write_min_utility,
@@ -41,7 +49,7 @@ fn main() {
     let mut total_tokens = 0usize;
 
     println!(
-        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={} train_decoder={} train_embedding={} decoder_lr={} embed_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={}",
+        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={} train_decoder={} train_embedding={} train_deq={} train_state={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={}",
         batch,
         block_len,
         config.d_r,
@@ -50,8 +58,12 @@ fn main() {
         use_memory,
         train_decoder,
         train_embedding,
+        train_deq_transition,
+        train_state_update,
         decoder_lr,
         embed_lr,
+        deq_lr,
+        state_lr,
         gate_lr,
         memory_warmup_writes,
         memory_write_min_utility
@@ -68,7 +80,7 @@ fn main() {
 
         if train_decoder {
             println!(
-                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e}",
+                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} deq_loss={:.3e} state_loss={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e}",
                 step,
                 metrics.loss_pre,
                 metrics.loss_train,
@@ -81,6 +93,8 @@ fn main() {
                 metrics.fpm_gate_bias,
                 metrics.deq_iterations,
                 metrics.deq_residual,
+                metrics.deq_residual_loss,
+                metrics.state_update_loss,
                 metrics.fast_gate_mean,
                 metrics.fpm_gate_mean,
                 metrics.h_rms,
@@ -89,7 +103,7 @@ fn main() {
             );
         } else {
             println!(
-                "step={} loss={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
+                "step={} loss={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} deq_loss={:.3e} state_loss={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
                 step,
                 metrics.loss_pre,
                 metrics.memory_utility,
@@ -100,6 +114,8 @@ fn main() {
                 metrics.fpm_gate_bias,
                 metrics.deq_iterations,
                 metrics.deq_residual,
+                metrics.deq_residual_loss,
+                metrics.state_update_loss,
                 metrics.fast_gate_mean,
                 metrics.fpm_gate_mean,
                 metrics.h_rms

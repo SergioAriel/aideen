@@ -66,6 +66,22 @@ latent gradient from the decoder. This gives the experimental path a real
 token-representation learning surface while the full implicit DEQ adjoint is
 still pending.
 
+`DeqTransition` now has explicit trainable scalar parameters for the input
+composition and causal mixer blend. The experimental training objective is local
+fixed-point consistency:
+
+```text
+L_deq_residual = ||f_theta(Z*, X, h_prev, memory) - Z*||^2
+```
+
+`RecurrentStateUpdate` now has explicit trainable scalar parameters for
+candidate/gate composition. The experimental local objective is to make the
+inter-block recurrent state preserve the block summary:
+
+```text
+L_state = ||h_curr - pool(Z*)||^2
+```
+
 Memory reading and writing are separated:
 
 - `use_memory`: controls whether fast/FPM retrieval conditions the DEQ.
@@ -105,8 +121,7 @@ The old GPU shader path is still present because it owns current training/backwa
 
 Next migration steps:
 
-1. Replace scalar fusion feedback with full trainable fusion projections.
-2. Add trainable state update and DEQ transition parameters.
-3. Implement block-level backward through those components, then implicit/adjoint DEQ gradients.
-4. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
-5. Retire token-serial DEQ as default once block path trains with parity.
+1. Replace scalar fusion/state/transition parameters with full trainable projections.
+2. Implement implicit/adjoint DEQ gradients instead of local finite-difference residual training.
+3. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
+4. Retire token-serial DEQ as default once block path trains with parity.
