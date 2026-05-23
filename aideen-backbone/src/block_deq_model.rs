@@ -132,6 +132,7 @@ pub struct ModelBlockOutput {
 #[derive(Clone, Debug)]
 pub struct BlockTrainConfig {
     pub use_memory: bool,
+    pub use_fpm_memory: bool,
     pub train_decoder: bool,
     pub train_embedding: bool,
     pub train_deq_transition: bool,
@@ -147,6 +148,7 @@ pub struct BlockTrainConfig {
     pub fpm_min_utility: f32,
     pub fpm_min_stability: f32,
     pub fpm_consolidate_every: usize,
+    pub value_mode: FastValueMode,
     pub consolidate_fpm: bool,
 }
 
@@ -154,6 +156,7 @@ impl Default for BlockTrainConfig {
     fn default() -> Self {
         Self {
             use_memory: false,
+            use_fpm_memory: false,
             train_decoder: true,
             train_embedding: true,
             train_deq_transition: true,
@@ -169,7 +172,36 @@ impl Default for BlockTrainConfig {
             fpm_min_utility: 1.0e-6,
             fpm_min_stability: 0.0,
             fpm_consolidate_every: 2,
-            consolidate_fpm: true,
+            value_mode: FastValueMode::DeltaH,
+            consolidate_fpm: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FastValueMode {
+    Z,
+    DeltaH,
+    ZDelta,
+    ZDeltaError,
+}
+
+impl FastValueMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "z" | "z_star" => Self::Z,
+            "delta" | "delta_h" | "dh" => Self::DeltaH,
+            "z_delta" | "zdh" => Self::ZDelta,
+            _ => Self::ZDeltaError,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Z => "z",
+            Self::DeltaH => "delta_h",
+            Self::ZDelta => "z_delta",
+            Self::ZDeltaError => "z_delta_error",
         }
     }
 }
@@ -191,6 +223,10 @@ pub struct BlockTrainMetrics {
     pub transition_consistency_loss: f32,
     pub fast_gate_bias: f32,
     pub fpm_gate_bias: f32,
+    pub deq_iterations_without_memory: usize,
+    pub deq_residual_without_memory: f32,
+    pub deq_iteration_delta: isize,
+    pub deq_residual_delta: f32,
     pub deq_iterations: usize,
     pub deq_residual: f32,
     pub fast_gate_mean: f32,
@@ -327,7 +363,16 @@ impl FastAssociativeMemory {
         z_star: &Tensor3,
         h_curr: &Tensor2,
     ) {
-        self.write_from_block_with_score(x, h_prev, z_star, h_curr, 0.0, 0.0, 0);
+        self.write_from_block_with_score(
+            x,
+            h_prev,
+            z_star,
+            h_curr,
+            0.0,
+            0.0,
+            0,
+            FastValueMode::DeltaH,
+        );
     }
 
     pub fn write_from_block_with_score(
@@ -339,6 +384,7 @@ impl FastAssociativeMemory {
         surprise: f32,
         loss_improvement: f32,
         step: usize,
+        value_mode: FastValueMode,
     ) {
         assert_eq!(x.b, z_star.b);
         assert_eq!(x.k, z_star.k);
@@ -352,8 +398,15 @@ impl FastAssociativeMemory {
                     let hc = h_curr.get(bi, di);
                     let z = z_star.get(bi, ti, di);
                     let x_val = x.get(bi, ti, di);
+                    let delta_h = hc - hp;
+                    let delta_z = z - x_val;
                     key[di] = 0.5 * hp + 0.25 * x.get(bi, ti, di) + 0.25 * z;
-                    value[di] = 0.45 * z + 0.35 * (hc - hp) + 0.20 * (z - x_val);
+                    value[di] = match value_mode {
+                        FastValueMode::Z => z,
+                        FastValueMode::DeltaH => delta_h,
+                        FastValueMode::ZDelta => 0.55 * z + 0.45 * delta_h,
+                        FastValueMode::ZDeltaError => 0.45 * z + 0.35 * delta_h + 0.20 * delta_z,
+                    };
                 }
                 let key = normalized(key);
                 let value = normalized(value);
@@ -1043,6 +1096,29 @@ impl BlockDeqModel {
             block_len,
             h_prev,
             use_memory,
+            false,
+            write_memory,
+            0,
+        )
+    }
+
+    pub fn forward_block_with_memory_options(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        use_fast_memory: bool,
+        use_fpm_memory: bool,
+        write_memory: bool,
+    ) -> ModelBlockOutput {
+        self.forward_block_with_options_at_step(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            use_fast_memory,
+            use_fpm_memory,
             write_memory,
             0,
         )
@@ -1054,19 +1130,20 @@ impl BlockDeqModel {
         batch: usize,
         block_len: usize,
         h_prev: &Tensor2,
-        use_memory: bool,
+        use_fast_memory: bool,
+        use_fpm_memory: bool,
         write_memory: bool,
         step: usize,
     ) -> ModelBlockOutput {
         assert_eq!(h_prev.b, batch);
         let x = self.embed.forward(tokens, batch, block_len);
         let q = make_memory_query(&x, h_prev);
-        let r_fast = if use_memory {
+        let r_fast = if use_fast_memory {
             self.fast_memory.retrieve_and_touch(&q, step)
         } else {
             Tensor3::zeros(batch, block_len, x.d)
         };
-        let r_fpm = if use_memory {
+        let r_fpm = if use_fpm_memory {
             self.fpm.retrieve(&q)
         } else {
             Tensor3::zeros(batch, block_len, x.d)
@@ -1125,13 +1202,15 @@ impl BlockDeqModel {
         train: &BlockTrainConfig,
     ) -> BlockTrainStepOutput {
         let targets = next_token_targets(tokens, self.decoder.vocab_size);
-        let loss_without_memory = if train.use_memory {
-            let ablated =
-                self.forward_block_with_options(tokens, batch, block_len, h_prev, false, false);
-            Some(block_cross_entropy_loss(&ablated.logits, &targets))
+        let any_memory_enabled = train.use_memory || train.use_fpm_memory;
+        let ablated_without_memory = if any_memory_enabled {
+            Some(self.forward_block_with_options(tokens, batch, block_len, h_prev, false, false))
         } else {
             None
         };
+        let loss_without_memory = ablated_without_memory
+            .as_ref()
+            .map(|ablated| block_cross_entropy_loss(&ablated.logits, &targets));
 
         let out = self.forward_block_with_options_at_step(
             tokens,
@@ -1139,6 +1218,7 @@ impl BlockDeqModel {
             block_len,
             h_prev,
             train.use_memory,
+            train.use_fpm_memory,
             false,
             step,
         );
@@ -1178,9 +1258,10 @@ impl BlockDeqModel {
                 loss_pre,
                 memory_utility,
                 step,
+                train.value_mode,
             );
         }
-        if train.use_memory {
+        if any_memory_enabled {
             self.train_memory_gates_from_utility(memory_utility, train.gate_lr);
         }
 
@@ -1198,6 +1279,7 @@ impl BlockDeqModel {
         };
         let should_consolidate = train.consolidate_fpm
             && train.use_memory
+            && train.use_fpm_memory
             && train.fpm_consolidate_every > 0
             && step > 0
             && step % train.fpm_consolidate_every == 0;
@@ -1212,6 +1294,12 @@ impl BlockDeqModel {
         let post_logits = self.decoder.forward(&out.z_star);
         let loss_post = block_cross_entropy_loss(&post_logits, &targets);
         let (fast_gate_bias, fpm_gate_bias) = self.fusion.biases();
+        let deq_iterations_without_memory = ablated_without_memory
+            .as_ref()
+            .map_or(out.deq_iterations, |ablated| ablated.deq_iterations);
+        let deq_residual_without_memory = ablated_without_memory
+            .as_ref()
+            .map_or(out.deq_residual, |ablated| ablated.deq_residual);
         let metrics = BlockTrainMetrics {
             loss_pre,
             loss_train: train_out.as_ref().map_or(loss_pre, |out| out.loss),
@@ -1232,6 +1320,11 @@ impl BlockDeqModel {
             ),
             fast_gate_bias,
             fpm_gate_bias,
+            deq_iterations_without_memory,
+            deq_residual_without_memory,
+            deq_iteration_delta: out.deq_iterations as isize
+                - deq_iterations_without_memory as isize,
+            deq_residual_delta: out.deq_residual - deq_residual_without_memory,
             deq_iterations: out.deq_iterations,
             deq_residual: out.deq_residual,
             fast_gate_mean: out.fast_gate_mean,
@@ -1464,9 +1557,36 @@ mod tests {
             data: vec![0.2, 0.0],
         };
 
-        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, -1.0, 0);
-        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, 0.5, 1);
-        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, 0.4, 2);
+        fast.write_from_block_with_score(
+            &x,
+            &h_prev,
+            &z,
+            &h_curr,
+            0.1,
+            -1.0,
+            0,
+            FastValueMode::ZDeltaError,
+        );
+        fast.write_from_block_with_score(
+            &x,
+            &h_prev,
+            &z,
+            &h_curr,
+            0.1,
+            0.5,
+            1,
+            FastValueMode::ZDeltaError,
+        );
+        fast.write_from_block_with_score(
+            &x,
+            &h_prev,
+            &z,
+            &h_curr,
+            0.1,
+            0.4,
+            2,
+            FastValueMode::ZDeltaError,
+        );
 
         assert_eq!(fast.len(), 2);
         assert!(fast.utility_mean() > 0.0);
@@ -1483,13 +1603,31 @@ mod tests {
             d: 2,
             data: vec![0.2, 0.0],
         };
-        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, -0.5, 0);
+        fast.write_from_block_with_score(
+            &x,
+            &h_prev,
+            &z,
+            &h_curr,
+            0.1,
+            -0.5,
+            0,
+            FastValueMode::ZDeltaError,
+        );
 
         let mut fpm = SlowFpmMemory::new(4, 2);
         fpm.consolidate_from_fast_filtered(&fast, 1.0, 1.0e-6, 0.0);
         assert_eq!(fpm.len(), 0);
 
-        fast.write_from_block_with_score(&x, &h_prev, &z, &h_curr, 0.1, 0.5, 1);
+        fast.write_from_block_with_score(
+            &x,
+            &h_prev,
+            &z,
+            &h_curr,
+            0.1,
+            0.5,
+            1,
+            FastValueMode::ZDeltaError,
+        );
         fpm.consolidate_from_fast_filtered(&fast, 1.0, 1.0e-6, 0.0);
         assert!(fpm.len() > 0);
     }

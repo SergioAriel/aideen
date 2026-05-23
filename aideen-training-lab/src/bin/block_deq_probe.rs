@@ -1,4 +1,4 @@
-use aideen_backbone::block_deq_model::{BlockDeqModel, BlockTrainConfig, Tensor2};
+use aideen_backbone::block_deq_model::{BlockDeqModel, BlockTrainConfig, FastValueMode, Tensor2};
 use aideen_core::state::ArchitectureConfig;
 
 fn main() {
@@ -6,6 +6,7 @@ fn main() {
     let block_len = env_usize("AIDEEN_BLOCK_DEQ_K", 8);
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 4);
     let use_memory = env_bool("AIDEEN_BLOCK_DEQ_MEMORY", false);
+    let use_fpm_memory = env_bool("AIDEEN_BLOCK_DEQ_FPM", false);
     let train_decoder = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DECODER", true);
     let train_embedding = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_EMBED", true);
     let train_deq_transition = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_DEQ", true);
@@ -21,6 +22,11 @@ fn main() {
     let fpm_min_utility = env_f32("AIDEEN_BLOCK_DEQ_FPM_MIN_UTILITY", 1.0e-6);
     let fpm_min_stability = env_f32("AIDEEN_BLOCK_DEQ_FPM_MIN_STABILITY", 0.0);
     let fpm_consolidate_every = env_usize("AIDEEN_BLOCK_DEQ_FPM_CONSOLIDATE_EVERY", 2);
+    let consolidate_fpm = env_bool("AIDEEN_BLOCK_DEQ_CONSOLIDATE_FPM", use_fpm_memory);
+    let value_mode = std::env::var("AIDEEN_BLOCK_DEQ_VALUE_MODE")
+        .ok()
+        .map(|v| FastValueMode::parse(&v))
+        .unwrap_or(FastValueMode::DeltaH);
 
     let mut config = ArchitectureConfig {
         d_r: env_usize("AIDEEN_BLOCK_DEQ_D", 32),
@@ -36,6 +42,7 @@ fn main() {
     let mut h_curr = Tensor2::zeros(batch, config.d_r);
     let train_config = BlockTrainConfig {
         use_memory,
+        use_fpm_memory,
         train_decoder,
         train_embedding,
         train_deq_transition,
@@ -51,19 +58,22 @@ fn main() {
         fpm_min_utility,
         fpm_min_stability,
         fpm_consolidate_every,
-        consolidate_fpm: true,
+        value_mode,
+        consolidate_fpm,
     };
     let mut total_loss = 0.0f32;
     let mut total_tokens = 0usize;
 
     println!(
-        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} memory={} train_decoder={} train_embedding={} train_deq={} train_state={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={}",
+        "block_deq_probe batch={} block_len={} d={} vocab={} steps={} fast_memory={} fpm_memory={} value_mode={} train_decoder={} train_embedding={} train_deq={} train_state={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={}",
         batch,
         block_len,
         config.d_r,
         config.vocab_size,
         steps,
         use_memory,
+        use_fpm_memory,
+        value_mode.label(),
         train_decoder,
         train_embedding,
         train_deq_transition,
@@ -78,7 +88,8 @@ fn main() {
         fpm_min_usage,
         fpm_min_utility,
         fpm_min_stability,
-        fpm_consolidate_every
+        fpm_consolidate_every,
+        consolidate_fpm
     );
 
     for step in 0..steps {
@@ -92,7 +103,7 @@ fn main() {
 
         if train_decoder {
             println!(
-                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} key_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} deq_loss={:.3e} state_loss={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e}",
+                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} key_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e}",
                 step,
                 metrics.loss_pre,
                 metrics.loss_train,
@@ -110,7 +121,10 @@ fn main() {
                 metrics.fast_gate_bias,
                 metrics.fpm_gate_bias,
                 metrics.deq_iterations,
+                metrics.deq_iterations_without_memory,
+                metrics.deq_iteration_delta,
                 metrics.deq_residual,
+                metrics.deq_residual_delta,
                 metrics.deq_residual_loss,
                 metrics.state_update_loss,
                 metrics.fast_gate_mean,
@@ -121,7 +135,7 @@ fn main() {
             );
         } else {
             println!(
-                "step={} loss={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} key_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={} residual={:.3e} deq_loss={:.3e} state_loss={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
+                "step={} loss={:.4} mem_utility={:.4} mem_write={} fast_entries={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} key_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e}",
                 step,
                 metrics.loss_pre,
                 metrics.memory_utility,
@@ -137,7 +151,10 @@ fn main() {
                 metrics.fast_gate_bias,
                 metrics.fpm_gate_bias,
                 metrics.deq_iterations,
+                metrics.deq_iterations_without_memory,
+                metrics.deq_iteration_delta,
                 metrics.deq_residual,
+                metrics.deq_residual_delta,
                 metrics.deq_residual_loss,
                 metrics.state_update_loss,
                 metrics.fast_gate_mean,

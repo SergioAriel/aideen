@@ -84,8 +84,30 @@ L_state = ||h_curr - pool(Z*)||^2
 
 Memory reading and writing are separated:
 
-- `use_memory`: controls whether fast/FPM retrieval conditions the DEQ.
+- `use_memory`: controls whether fast associative retrieval conditions the DEQ.
+- `use_fpm_memory`: controls whether slow FPM retrieval conditions the DEQ.
 - `write_memory`: controls whether the solved block writes transition traces.
+
+This keeps the staged plan measurable:
+
+- stage 1: no memory
+- stage 2: fast memory only
+- stage 3: fast memory plus FPM
+
+The default value payload is now `delta_h`, matching the plan invariant:
+
+```text
+key   = latent condition
+value = useful latent transition
+```
+
+Other experimental value modes remain available through
+`AIDEEN_BLOCK_DEQ_VALUE_MODE`:
+
+- `z`
+- `delta_h`
+- `z_delta`
+- `z_delta_error`
 
 Fast memory entries now carry metadata:
 
@@ -107,11 +129,28 @@ without memory:
 memory_utility = loss_without_memory - loss_with_memory
 ```
 
+It also logs DEQ ablation metrics:
+
+- `deq_iter=with/without`
+- `deq_iter_delta`
+- `residual_delta`
+
+The expected sign is:
+
+```text
+residual_delta < 0
+```
+
+when memory moves the solve closer to the same fixed-point field. If residual
+improves but cross-entropy worsens, the memory is helping convergence while
+injecting the wrong predictive transition.
+
 Fast memory writes are utility-gated after a configurable warmup. Fusion gate
 biases receive utility feedback, so harmful memory closes the gate instead of
 remaining permanently injected.
 
-FPM consolidation is also filtered. It only consumes fast traces that pass:
+FPM consolidation is also filtered and opt-in. It only consumes fast traces that
+pass:
 
 - minimum usage
 - minimum positive utility
