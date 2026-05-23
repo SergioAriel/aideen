@@ -73,6 +73,42 @@ Operational rule: "Do not leave a failing change as default" does not mean
 causally useful pieces, and keep unvalidated architecture/dynamics behind an
 experimental path or out of default behavior.
 
+## Partial-Cause Improvement Rule
+
+When a change improves a causally relevant subproblem but does not yet improve
+the primary objective, do not collapse that outcome into a binary
+"works/doesn't work" judgment.
+
+Required process:
+
+1. Separate objective from mechanism:
+- Check whether the main task metric regressed, stayed flat, or improved.
+- Separately check whether the targeted internal mechanism actually improved.
+
+2. Classify the result:
+- **Keep active** if the change improves the targeted mechanism and does not
+  worsen the primary objective.
+- **Keep experimental** if the change improves the targeted mechanism but the
+  primary objective still regresses, provided the mechanism is still believed to
+  be a real sub-cause and the implementation can be refined further.
+- **Reject** only if the mechanism itself does not improve, or if the change
+  degrades the primary objective without yielding a clear causal gain elsewhere.
+
+3. Do not over-revert:
+- Do not remove a mechanism-improving change solely because it failed to
+  produce an end-to-end win on the first iteration.
+- Instead, use the improved mechanism as a new stable surface for locating the
+  next blocking cause.
+
+4. Report explicitly:
+- Which internal mechanism improved.
+- Whether the primary objective improved, stayed flat, or regressed.
+- Why the change remains active, experimental, or rejected.
+
+Operational rule: "Not yet sufficient" is not the same as "wrong". A change
+that corrects a real sub-cause and does not harm the main objective should be
+preserved while the next blocking cause is investigated.
+
 ## Patch Definition
 
 Do not classify a change as "real" based on the category of intervention applied or avoided.
