@@ -105,6 +105,11 @@ parameters rather than full dense matrices. This is intentional: it gives the
 experimental path a measurable learned projection surface without pretending the
 final GPU/backward implementation is done.
 
+Retrieval now supports an experimental `top-k` cosine read with a minimum
+similarity threshold, so memory can materialize as a weighted mixture of
+plausible transition traces instead of a brittle top-1 jump. The default
+remains `top_k=1` until this variant beats the current memory baseline.
+
 The default value payload is `delta_h`, matching the plan invariant:
 
 ```text
@@ -177,8 +182,10 @@ The probe logs:
 - `fast_usage`
 - `fast_util`
 - `key_sim`
+- `fast_sim`
 - `fpm_usage`
 - `fpm_stab`
+- `fpm_sim`
 - `trans_cons`
 - `mem_proj_loss`
 

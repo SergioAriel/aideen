@@ -127,6 +127,8 @@ pub struct ModelBlockOutput {
     pub deq_residual: f32,
     pub fast_gate_mean: f32,
     pub fpm_gate_mean: f32,
+    pub fast_retrieval_similarity: f32,
+    pub fpm_retrieval_similarity: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +148,8 @@ pub struct BlockTrainConfig {
     pub gate_lr: f32,
     pub memory_warmup_writes: usize,
     pub memory_write_min_utility: f32,
+    pub memory_retrieval_top_k: usize,
+    pub memory_retrieval_min_cosine: f32,
     pub fpm_min_usage: f32,
     pub fpm_min_utility: f32,
     pub fpm_min_stability: f32,
@@ -172,6 +176,8 @@ impl Default for BlockTrainConfig {
             gate_lr: 0.2,
             memory_warmup_writes: 1,
             memory_write_min_utility: 0.0,
+            memory_retrieval_top_k: 1,
+            memory_retrieval_min_cosine: 0.0,
             fpm_min_usage: 1.0,
             fpm_min_utility: 1.0e-6,
             fpm_min_stability: 0.0,
@@ -368,6 +374,8 @@ pub struct BlockTrainMetrics {
     pub transition_consistency_loss: f32,
     pub fast_gate_bias: f32,
     pub fpm_gate_bias: f32,
+    pub fast_retrieval_similarity: f32,
+    pub fpm_retrieval_similarity: f32,
     pub deq_iterations_without_memory: usize,
     pub deq_residual_without_memory: f32,
     pub deq_iteration_delta: isize,
@@ -457,6 +465,11 @@ pub struct FastAssociativeMemory {
     d_model: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RetrievalStats {
+    pub mean_similarity: f32,
+}
+
 #[derive(Clone, Debug)]
 struct FastMemoryMeta {
     age: f32,
@@ -478,20 +491,40 @@ impl FastAssociativeMemory {
         }
     }
 
-    pub fn retrieve(&self, query: &Tensor3) -> Tensor3 {
-        retrieve_latent_bank(query, &self.keys, &self.values, self.d_model)
+    pub fn retrieve(&self, query: &Tensor3, top_k: usize, min_cosine: f32) -> Tensor3 {
+        retrieve_latent_bank(
+            query,
+            &self.keys,
+            &self.values,
+            self.d_model,
+            top_k,
+            min_cosine,
+        )
+        .0
     }
 
-    pub fn retrieve_and_touch(&mut self, query: &Tensor3, step: usize) -> Tensor3 {
-        let (out, used) =
-            retrieve_latent_bank_with_indices(query, &self.keys, &self.values, self.d_model);
+    pub fn retrieve_and_touch(
+        &mut self,
+        query: &Tensor3,
+        step: usize,
+        top_k: usize,
+        min_cosine: f32,
+    ) -> (Tensor3, RetrievalStats) {
+        let (out, used, stats) = retrieve_latent_bank_with_indices(
+            query,
+            &self.keys,
+            &self.values,
+            self.d_model,
+            top_k,
+            min_cosine,
+        );
         for idx in used {
             if let Some(meta) = self.meta.get_mut(idx) {
                 meta.usage_count += 1.0;
                 meta.last_used_step = step;
             }
         }
-        out
+        (out, stats)
     }
 
     pub fn len(&self) -> usize {
@@ -695,8 +728,20 @@ impl SlowFpmMemory {
         }
     }
 
-    pub fn retrieve(&self, query: &Tensor3) -> Tensor3 {
-        retrieve_latent_bank(query, &self.proto_keys, &self.proto_values, self.d_model)
+    pub fn retrieve(
+        &self,
+        query: &Tensor3,
+        top_k: usize,
+        min_cosine: f32,
+    ) -> (Tensor3, RetrievalStats) {
+        retrieve_latent_bank(
+            query,
+            &self.proto_keys,
+            &self.proto_values,
+            self.d_model,
+            top_k,
+            min_cosine,
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -760,7 +805,13 @@ impl SlowFpmMemory {
 
 #[derive(Clone, Debug)]
 pub struct MemoryFusion {
+    fast_x: f32,
+    fast_h: f32,
+    fast_mem: f32,
     fast_bias: f32,
+    fpm_x: f32,
+    fpm_h: f32,
+    fpm_mem: f32,
     fpm_bias: f32,
     pub last_fast_gate_mean: f32,
     pub last_fpm_gate_mean: f32,
@@ -769,7 +820,13 @@ pub struct MemoryFusion {
 impl MemoryFusion {
     pub fn new() -> Self {
         Self {
+            fast_x: 0.5,
+            fast_h: 0.25,
+            fast_mem: 1.0,
             fast_bias: 0.0,
+            fpm_x: 0.25,
+            fpm_h: 0.25,
+            fpm_mem: 1.0,
             fpm_bias: 0.0,
             last_fast_gate_mean: 0.0,
             last_fpm_gate_mean: 0.0,
@@ -796,8 +853,12 @@ impl MemoryFusion {
                     let hf = h_prev.get(bi, di);
                     let fast = r_fast.get(bi, ti, di);
                     let fpm = r_fpm.get(bi, ti, di);
-                    let g_fast = sigmoid(self.fast_bias + 0.5 * xf + 0.25 * hf + fast);
-                    let g_fpm = sigmoid(self.fpm_bias + 0.25 * xf + 0.25 * hf + fpm);
+                    let g_fast = sigmoid(
+                        self.fast_bias + self.fast_x * xf + self.fast_h * hf + self.fast_mem * fast,
+                    );
+                    let g_fpm = sigmoid(
+                        self.fpm_bias + self.fpm_x * xf + self.fpm_h * hf + self.fpm_mem * fpm,
+                    );
                     out.set(bi, ti, di, g_fast * fast + g_fpm * fpm);
                     fast_sum += g_fast;
                     fpm_sum += g_fpm;
@@ -814,6 +875,8 @@ impl MemoryFusion {
         let signal = utility.clamp(-1.0, 1.0);
         self.fast_bias = (self.fast_bias + lr * signal).clamp(-4.0, 4.0);
         self.fpm_bias = (self.fpm_bias + 0.5 * lr * signal).clamp(-4.0, 4.0);
+        self.fast_mem = (self.fast_mem + 0.25 * lr * signal).clamp(-2.0, 2.0);
+        self.fpm_mem = (self.fpm_mem + 0.125 * lr * signal).clamp(-2.0, 2.0);
     }
 
     pub fn biases(&self) -> (f32, f32) {
@@ -1271,6 +1334,8 @@ impl BlockDeqModel {
             use_memory,
             false,
             write_memory,
+            1,
+            0.0,
             0,
         )
     }
@@ -1293,6 +1358,8 @@ impl BlockDeqModel {
             use_fast_memory,
             use_fpm_memory,
             write_memory,
+            1,
+            0.0,
             0,
         )
     }
@@ -1306,20 +1373,29 @@ impl BlockDeqModel {
         use_fast_memory: bool,
         use_fpm_memory: bool,
         write_memory: bool,
+        retrieval_top_k: usize,
+        retrieval_min_cosine: f32,
         step: usize,
     ) -> ModelBlockOutput {
         assert_eq!(h_prev.b, batch);
         let x = self.embed.forward(tokens, batch, block_len);
         let q = self.memory_projection.query(&x, h_prev);
-        let r_fast = if use_fast_memory {
-            self.fast_memory.retrieve_and_touch(&q, step)
+        let (r_fast, fast_retrieval) = if use_fast_memory {
+            self.fast_memory
+                .retrieve_and_touch(&q, step, retrieval_top_k, retrieval_min_cosine)
         } else {
-            Tensor3::zeros(batch, block_len, x.d)
+            (
+                Tensor3::zeros(batch, block_len, x.d),
+                RetrievalStats::default(),
+            )
         };
-        let r_fpm = if use_fpm_memory {
-            self.fpm.retrieve(&q)
+        let (r_fpm, fpm_retrieval) = if use_fpm_memory {
+            self.fpm.retrieve(&q, retrieval_top_k, retrieval_min_cosine)
         } else {
-            Tensor3::zeros(batch, block_len, x.d)
+            (
+                Tensor3::zeros(batch, block_len, x.d),
+                RetrievalStats::default(),
+            )
         };
         let memory = self.fusion.forward(&x, h_prev, &r_fast, &r_fpm);
         let deq_out = self.deq.solve(&x, h_prev, &memory);
@@ -1343,6 +1419,8 @@ impl BlockDeqModel {
             deq_residual: deq_out.residual,
             fast_gate_mean: self.fusion.last_fast_gate_mean,
             fpm_gate_mean: self.fusion.last_fpm_gate_mean,
+            fast_retrieval_similarity: fast_retrieval.mean_similarity,
+            fpm_retrieval_similarity: fpm_retrieval.mean_similarity,
         }
     }
 
@@ -1396,6 +1474,8 @@ impl BlockDeqModel {
             train.use_memory,
             train.use_fpm_memory,
             false,
+            train.memory_retrieval_top_k,
+            train.memory_retrieval_min_cosine,
             step,
         );
         let loss_pre = block_cross_entropy_loss(&out.logits, &targets);
@@ -1503,6 +1583,8 @@ impl BlockDeqModel {
             ),
             fast_gate_bias,
             fpm_gate_bias,
+            fast_retrieval_similarity: out.fast_retrieval_similarity,
+            fpm_retrieval_similarity: out.fpm_retrieval_similarity,
             deq_iterations_without_memory,
             deq_residual_without_memory,
             deq_iteration_delta: out.deq_iterations as isize
@@ -1602,8 +1684,12 @@ fn retrieve_latent_bank(
     keys: &[Vec<f32>],
     values: &[Vec<f32>],
     d_model: usize,
-) -> Tensor3 {
-    retrieve_latent_bank_with_indices(query, keys, values, d_model).0
+    top_k: usize,
+    min_cosine: f32,
+) -> (Tensor3, RetrievalStats) {
+    let (out, _, stats) =
+        retrieve_latent_bank_with_indices(query, keys, values, d_model, top_k, min_cosine);
+    (out, stats)
 }
 
 fn retrieve_latent_bank_with_indices(
@@ -1611,26 +1697,59 @@ fn retrieve_latent_bank_with_indices(
     keys: &[Vec<f32>],
     values: &[Vec<f32>],
     d_model: usize,
-) -> (Tensor3, Vec<usize>) {
+    top_k: usize,
+    min_cosine: f32,
+) -> (Tensor3, Vec<usize>, RetrievalStats) {
     if keys.is_empty() {
-        return (Tensor3::zeros(query.b, query.k, query.d), Vec::new());
+        return (
+            Tensor3::zeros(query.b, query.k, query.d),
+            Vec::new(),
+            RetrievalStats::default(),
+        );
     }
     let mut out = Tensor3::zeros(query.b, query.k, query.d);
     let mut used = Vec::with_capacity(query.b * query.k);
+    let mut sim_sum = 0.0;
+    let mut sim_n = 0usize;
     for bi in 0..query.b {
         for ti in 0..query.k {
             let mut q = vec![0.0; d_model];
             for (d, qd) in q.iter_mut().enumerate().take(d_model) {
                 *qd = query.get(bi, ti, d);
             }
-            let idx = best_cosine(&q, keys).map(|(idx, _)| idx).unwrap_or(0);
-            used.push(idx);
+            let matches = top_cosine(&q, keys, top_k.max(1), min_cosine);
+            if matches.is_empty() {
+                continue;
+            }
+            for (idx, sim) in &matches {
+                used.push(*idx);
+                sim_sum += *sim;
+                sim_n += 1;
+            }
+            let sim_floor = min_cosine.max(0.0);
+            let mut weight_sum = 0.0;
+            let mut weights = Vec::with_capacity(matches.len());
+            for (_, sim) in &matches {
+                let w = (*sim - sim_floor).max(0.0) + 1.0e-3;
+                weights.push(w);
+                weight_sum += w;
+            }
             for di in 0..query.d {
-                out.set(bi, ti, di, values[idx][di]);
+                let mut mixed = 0.0;
+                for ((idx, _), w) in matches.iter().zip(weights.iter()) {
+                    mixed += (w / weight_sum.max(1.0e-6)) * values[*idx][di];
+                }
+                out.set(bi, ti, di, mixed);
             }
         }
     }
-    (out, used)
+    (
+        out,
+        used,
+        RetrievalStats {
+            mean_similarity: sim_sum / sim_n.max(1) as f32,
+        },
+    )
 }
 
 fn best_cosine(query: &[f32], keys: &[Vec<f32>]) -> Option<(usize, f32)> {
@@ -1638,6 +1757,23 @@ fn best_cosine(query: &[f32], keys: &[Vec<f32>]) -> Option<(usize, f32)> {
         .enumerate()
         .map(|(idx, key)| (idx, cosine(query, key)))
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+fn top_cosine(
+    query: &[f32],
+    keys: &[Vec<f32>],
+    top_k: usize,
+    min_cosine: f32,
+) -> Vec<(usize, f32)> {
+    let mut scored: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, key)| (idx, cosine(query, key)))
+        .filter(|(_, sim)| *sim >= min_cosine)
+        .collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(top_k.max(1));
+    scored
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -1837,6 +1973,19 @@ mod tests {
 
         assert!((values[0][0] - 0.3).abs() < 1.0e-6);
         assert!((values[0][1] - 0.4).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn retrieval_can_mix_top_k_entries() {
+        let query = Tensor3::from_fn(1, 1, 2, |_, _, d| if d == 0 { 1.0 } else { 0.0 });
+        let keys = vec![vec![1.0, 0.0], vec![0.8, 0.2]];
+        let values = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+
+        let (out, _, stats) = retrieve_latent_bank_with_indices(&query, &keys, &values, 2, 2, 0.0);
+
+        assert!(out.get(0, 0, 0) > 0.0);
+        assert!(out.get(0, 0, 1) > 0.0);
+        assert!(stats.mean_similarity > 0.5);
     }
 
     #[test]
