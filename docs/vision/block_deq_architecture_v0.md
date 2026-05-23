@@ -33,17 +33,20 @@ Rust module:
 
 - `aideen-backbone/src/block_deq_model.rs`
 
-It introduces:
+It now introduces:
 
 - `BlockDeqModel`
 - `BlockTrainConfig`
 - `BlockTrainMetrics`
 - `BlockDeq`
 - `DeqTransition`
-- `CausalMixer`
+- `DeqMixer`
 - `FastAssociativeMemory`
 - `SlowFpmMemory`
 - `MemoryFusion`
+- `SlotRouter`
+- `CrossRead`
+- `LowRankLinear`
 - `RecurrentStateUpdate`
 - `Decoder`
 
@@ -99,18 +102,24 @@ This keeps the staged plan measurable:
 - stage 2: fast memory only
 - stage 3: fast memory plus FPM
 
-Memory projection is now explicit:
+Memory projection is now explicit and low-rank:
 
 - `q = Wq[x, h_prev]`
 - `key = Wk[h_prev, x, z*]`
 - `value = Wv[z*, delta_h, delta_z]`
 
-In this CPU scaffold, `Wq/Wk/Wv` are represented as trainable scalar projection
-parameters rather than full dense matrices. This is intentional: it gives the
-experimental path a measurable learned projection surface without pretending the
-final GPU/backward implementation is done.
+In this CPU scaffold, `Wq/Wk/Wv` are implemented as trainable low-rank
+operators, not scalar blends. This corrects the earlier failure mode where all
+memory geometry collapsed onto shared coefficients and the model could not learn
+subspace-specific retrieval conditions or transition values.
 
-Retrieval now supports an experimental `top-k` cosine read with a minimum
+The probe now logs explicit projection diagnostics:
+
+- `projected_query_similarity`
+- `projected_key_similarity`
+- `projected_value_rms`
+
+Retrieval supports `top-k` cosine read with a minimum
 similarity threshold, so memory can materialize as a weighted mixture of
 plausible transition traces instead of a brittle top-1 jump. The default
 remains `top_k=1` until this variant beats the current memory baseline.
@@ -175,12 +184,39 @@ Fast memory writes are utility-gated after a configurable warmup. Fusion gate
 biases receive utility feedback, so harmful memory closes the gate instead of
 remaining permanently injected.
 
-FPM consolidation is also filtered and opt-in. It only consumes fast traces that
+`slots` mode is no longer positional pooling. It now uses:
+
+- learned token-to-slot routing
+- a routed slot field solve
+- learned token readback from solved slots
+
+The probe logs routing observability:
+
+- `routing_entropy`
+- `slot_utilization`
+- `slot_collapse_ratio`
+- `cross_read_sharpness`
+
+The DEQ mixer is no longer only a causal average. The experimental path now
+supports:
+
+- `avg`: backward-compatible average causal mixer
+- `conv`: causal depthwise convolution
+- `scan`: gated causal scan
+
+`conv` is the default experimental mode.
+
+FPM consolidation is filtered and opt-in. It only consumes fast traces that
 pass:
 
 - minimum usage
 - minimum positive utility
 - minimum stability
+
+When `AIDEEN_BLOCK_DEQ_FPM_MODE=operator`, FPM stores prototype-conditioned
+low-rank operators instead of raw prototype values. Retrieval then returns a
+delta materialized from the operator over the current latent conditioning
+vector, not a copied historical value.
 
 The probe logs:
 
@@ -193,6 +229,9 @@ The probe logs:
 - `fpm_sim`
 - `trans_cons`
 - `mem_proj_loss`
+- `fast_loss`
+- `fpm_loss`
+- `fused_loss`
 
 These correspond to the chat's failure checks:
 
@@ -222,9 +261,10 @@ That path remains only as legacy GPU/training infrastructure until the block DEQ
 
 The old GPU shader path is still present because it owns current training/backward/Picard machinery. It should not be considered the target architecture.
 
-Next migration steps:
+Remaining migration steps:
 
-1. Replace scalar fusion/state/transition parameters with full trainable projections.
-2. Implement implicit/adjoint DEQ gradients instead of local finite-difference residual training.
-3. Port the block DEQ solve to GPU over `[B, K, D]` or `[B, S, D]`.
-4. Retire token-serial DEQ as default once block path trains with parity.
+1. Replace the remaining scalar DEQ/state dynamics with dense or low-rank learned operators.
+2. Stabilize memory gating and slot routing so memory paths beat the no-memory slot baseline.
+3. Implement implicit/adjoint DEQ gradients instead of local residual/scaffold updates.
+4. Port the block/slot DEQ solve and memory paths to GPU over `[B, K, D]` or `[B, S, D]`.
+5. Retire token-serial DEQ as default once block path has training parity and wins on benchmarks.
