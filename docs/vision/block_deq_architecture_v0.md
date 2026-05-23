@@ -94,12 +94,28 @@ This keeps the staged plan measurable:
 - stage 2: fast memory only
 - stage 3: fast memory plus FPM
 
-The default value payload is now `delta_h`, matching the plan invariant:
+Memory projection is now explicit:
+
+- `q = Wq[x, h_prev]`
+- `key = Wk[h_prev, x, z*]`
+- `value = Wv[z*, delta_h, delta_z]`
+
+In this CPU scaffold, `Wq/Wk/Wv` are represented as trainable scalar projection
+parameters rather than full dense matrices. This is intentional: it gives the
+experimental path a measurable learned projection surface without pretending the
+final GPU/backward implementation is done.
+
+The default value payload is `delta_h`, matching the plan invariant:
 
 ```text
 key   = latent condition
 value = useful latent transition
 ```
+
+`value` is no longer normalized before storage. Only keys are normalized for
+cosine retrieval. This preserves the magnitude of the latent transition, which
+is required if the retrieved memory is supposed to materialize a state delta
+rather than just indicate a direction.
 
 Other experimental value modes remain available through
 `AIDEEN_BLOCK_DEQ_VALUE_MODE`:
@@ -164,6 +180,7 @@ The probe logs:
 - `fpm_usage`
 - `fpm_stab`
 - `trans_cons`
+- `mem_proj_loss`
 
 These correspond to the chat's failure checks:
 

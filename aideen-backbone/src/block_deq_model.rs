@@ -137,10 +137,12 @@ pub struct BlockTrainConfig {
     pub train_embedding: bool,
     pub train_deq_transition: bool,
     pub train_state_update: bool,
+    pub train_memory_projection: bool,
     pub decoder_lr: f32,
     pub embed_lr: f32,
     pub deq_lr: f32,
     pub state_lr: f32,
+    pub memory_projection_lr: f32,
     pub gate_lr: f32,
     pub memory_warmup_writes: usize,
     pub memory_write_min_utility: f32,
@@ -161,10 +163,12 @@ impl Default for BlockTrainConfig {
             train_embedding: true,
             train_deq_transition: true,
             train_state_update: true,
+            train_memory_projection: true,
             decoder_lr: 0.25,
             embed_lr: 0.05,
             deq_lr: 0.01,
             state_lr: 0.05,
+            memory_projection_lr: 0.01,
             gate_lr: 0.2,
             memory_warmup_writes: 1,
             memory_write_min_utility: 0.0,
@@ -207,6 +211,147 @@ impl FastValueMode {
 }
 
 #[derive(Clone, Debug)]
+pub struct MemoryProjection {
+    q_x: f32,
+    q_h: f32,
+    k_h: f32,
+    k_x: f32,
+    k_z: f32,
+    v_z: f32,
+    v_delta_h: f32,
+    v_delta_z: f32,
+}
+
+impl MemoryProjection {
+    pub fn new() -> Self {
+        Self {
+            q_x: 0.5,
+            q_h: 0.5,
+            k_h: 0.5,
+            k_x: 0.25,
+            k_z: 0.25,
+            v_z: 0.0,
+            v_delta_h: 1.0,
+            v_delta_z: 0.0,
+        }
+    }
+
+    pub fn query(&self, x: &Tensor3, h_prev: &Tensor2) -> Tensor3 {
+        Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
+            self.q_x * x.get(bi, ti, di) + self.q_h * h_prev.get(bi, di)
+        })
+    }
+
+    pub fn project_entries(
+        &self,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        z_star: &Tensor3,
+        h_curr: &Tensor2,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        assert_eq!(x.b, z_star.b);
+        assert_eq!(x.k, z_star.k);
+        assert_eq!(x.d, z_star.d);
+        let mut keys = Vec::with_capacity(x.b * x.k);
+        let mut values = Vec::with_capacity(x.b * x.k);
+        for bi in 0..x.b {
+            for ti in 0..x.k {
+                let mut key = vec![0.0; x.d];
+                let mut value = vec![0.0; x.d];
+                for di in 0..x.d {
+                    let hp = h_prev.get(bi, di);
+                    let hc = h_curr.get(bi, di);
+                    let z = z_star.get(bi, ti, di);
+                    let x_val = x.get(bi, ti, di);
+                    let delta_h = hc - hp;
+                    let delta_z = z - x_val;
+                    key[di] = self.k_h * hp + self.k_x * x_val + self.k_z * z;
+                    value[di] = self.v_z * z + self.v_delta_h * delta_h + self.v_delta_z * delta_z;
+                }
+                keys.push(normalized(key));
+                values.push(value);
+            }
+        }
+        (keys, values)
+    }
+
+    pub fn transition_loss(
+        &self,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        z_star: &Tensor3,
+        h_curr: &Tensor2,
+    ) -> f32 {
+        let (_, values) = self.project_entries(x, h_prev, z_star, h_curr);
+        let mut ss = 0.0;
+        let mut n = 0usize;
+        for bi in 0..x.b {
+            for ti in 0..x.k {
+                let entry = bi * x.k + ti;
+                for di in 0..x.d {
+                    let expected = h_curr.get(bi, di) - h_prev.get(bi, di);
+                    let diff = values[entry][di] - expected;
+                    ss += diff * diff;
+                    n += 1;
+                }
+            }
+        }
+        ss / n.max(1) as f32
+    }
+
+    pub fn train_transition_loss(
+        &mut self,
+        x: &Tensor3,
+        h_prev: &Tensor2,
+        z_star: &Tensor3,
+        h_curr: &Tensor2,
+        lr: f32,
+    ) -> f32 {
+        let base_loss = self.transition_loss(x, h_prev, z_star, h_curr);
+        let eps = 1.0e-3;
+        let base = self.params();
+        let mut grad = [0.0f32; 8];
+        for i in 0..grad.len() {
+            let mut plus = base;
+            plus[i] += eps;
+            self.set_params(plus);
+            let plus_loss = self.transition_loss(x, h_prev, z_star, h_curr);
+            grad[i] = (plus_loss - base_loss) / eps;
+        }
+        let mut next = base;
+        for i in 0..next.len() {
+            next[i] = (next[i] - lr * grad[i].clamp(-1.0, 1.0)).clamp(-2.0, 2.0);
+        }
+        self.set_params(next);
+        base_loss
+    }
+
+    fn params(&self) -> [f32; 8] {
+        [
+            self.q_x,
+            self.q_h,
+            self.k_h,
+            self.k_x,
+            self.k_z,
+            self.v_z,
+            self.v_delta_h,
+            self.v_delta_z,
+        ]
+    }
+
+    fn set_params(&mut self, params: [f32; 8]) {
+        self.q_x = params[0];
+        self.q_h = params[1];
+        self.k_h = params[2];
+        self.k_x = params[3];
+        self.k_z = params[4];
+        self.v_z = params[5];
+        self.v_delta_h = params[6];
+        self.v_delta_z = params[7];
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct BlockTrainMetrics {
     pub loss_pre: f32,
     pub loss_train: f32,
@@ -236,6 +381,7 @@ pub struct BlockTrainMetrics {
     pub embed_grad_rms: f32,
     pub deq_residual_loss: f32,
     pub state_update_loss: f32,
+    pub memory_projection_loss: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -409,7 +555,6 @@ impl FastAssociativeMemory {
                     };
                 }
                 let key = normalized(key);
-                let value = normalized(value);
                 let stability = cosine(&key, &value).abs();
                 self.keys.push(key);
                 self.values.push(value);
@@ -422,6 +567,33 @@ impl FastAssociativeMemory {
                     stability,
                 });
             }
+        }
+        self.evict_to_capacity(step);
+    }
+
+    pub fn write_projected_entries(
+        &mut self,
+        keys: Vec<Vec<f32>>,
+        values: Vec<Vec<f32>>,
+        surprise: f32,
+        loss_improvement: f32,
+        step: usize,
+    ) {
+        assert_eq!(keys.len(), values.len());
+        for (key, value) in keys.into_iter().zip(values.into_iter()) {
+            assert_eq!(key.len(), self.d_model);
+            assert_eq!(value.len(), self.d_model);
+            let stability = cosine(&key, &value).abs();
+            self.keys.push(normalized(key));
+            self.values.push(value);
+            self.meta.push(FastMemoryMeta {
+                age: 0.0,
+                usage_count: 1.0,
+                last_used_step: step,
+                surprise,
+                loss_improvement,
+                stability,
+            });
         }
         self.evict_to_capacity(step);
     }
@@ -565,7 +737,6 @@ impl SlowFpmMemory {
                         (1.0 - alpha) * self.proto_values[idx][d] + alpha * value[d];
                 }
                 self.proto_keys[idx] = normalized(std::mem::take(&mut self.proto_keys[idx]));
-                self.proto_values[idx] = normalized(std::mem::take(&mut self.proto_values[idx]));
                 self.stability[idx] =
                     0.5 * self.stability[idx] + 0.5 * cosine(value, &old_value).abs();
             }
@@ -1049,6 +1220,7 @@ impl Decoder {
 #[derive(Clone, Debug)]
 pub struct BlockDeqModel {
     pub embed: TokenEmbedding,
+    pub memory_projection: MemoryProjection,
     pub fast_memory: FastAssociativeMemory,
     pub fpm: SlowFpmMemory,
     pub fusion: MemoryFusion,
@@ -1061,6 +1233,7 @@ impl BlockDeqModel {
     pub fn new(config: &ArchitectureConfig, fast_entries: usize, fpm_prototypes: usize) -> Self {
         Self {
             embed: TokenEmbedding::new(config.vocab_size, config.d_r),
+            memory_projection: MemoryProjection::new(),
             fast_memory: FastAssociativeMemory::new(fast_entries, config.d_r),
             fpm: SlowFpmMemory::new(fpm_prototypes, config.d_r),
             fusion: MemoryFusion::new(),
@@ -1137,7 +1310,7 @@ impl BlockDeqModel {
     ) -> ModelBlockOutput {
         assert_eq!(h_prev.b, batch);
         let x = self.embed.forward(tokens, batch, block_len);
-        let q = make_memory_query(&x, h_prev);
+        let q = self.memory_projection.query(&x, h_prev);
         let r_fast = if use_fast_memory {
             self.fast_memory.retrieve_and_touch(&q, step)
         } else {
@@ -1154,8 +1327,11 @@ impl BlockDeqModel {
         let summary = deq_out.z_star.last_position();
         let h_curr = self.state_update.forward(h_prev, &summary);
         if write_memory {
+            let (keys, values) =
+                self.memory_projection
+                    .project_entries(&x, h_prev, &deq_out.z_star, &h_curr);
             self.fast_memory
-                .write_from_block(&x, h_prev, &deq_out.z_star, &h_curr);
+                .write_projected_entries(keys, values, 0.0, 0.0, step);
         }
         ModelBlockOutput {
             logits,
@@ -1246,20 +1422,27 @@ impl BlockDeqModel {
         } else {
             0.0
         };
-        let memory_written = train.use_memory
-            && (step < train.memory_warmup_writes
-                || memory_utility >= train.memory_write_min_utility);
-        if memory_written {
-            self.fast_memory.write_from_block_with_score(
+        let memory_projection_loss = if train.train_memory_projection {
+            self.memory_projection.train_transition_loss(
                 &out.x,
                 h_prev,
                 &out.z_star,
                 &out.h_curr,
-                loss_pre,
-                memory_utility,
-                step,
-                train.value_mode,
-            );
+                train.memory_projection_lr,
+            )
+        } else {
+            self.memory_projection
+                .transition_loss(&out.x, h_prev, &out.z_star, &out.h_curr)
+        };
+        let memory_written = train.use_memory
+            && (step < train.memory_warmup_writes
+                || memory_utility >= train.memory_write_min_utility);
+        if memory_written {
+            let (keys, values) =
+                self.memory_projection
+                    .project_entries(&out.x, h_prev, &out.z_star, &out.h_curr);
+            self.fast_memory
+                .write_projected_entries(keys, values, loss_pre, memory_utility, step);
         }
         if any_memory_enabled {
             self.train_memory_gates_from_utility(memory_utility, train.gate_lr);
@@ -1336,6 +1519,7 @@ impl BlockDeqModel {
             embed_grad_rms,
             deq_residual_loss,
             state_update_loss,
+            memory_projection_loss,
         };
         BlockTrainStepOutput {
             h_curr: out.h_curr,
@@ -1405,12 +1589,6 @@ fn transition_consistency_loss(memory: &Tensor3, h_prev: &Tensor2, h_curr: &Tens
         }
     }
     ss / n.max(1) as f32
-}
-
-fn make_memory_query(x: &Tensor3, h_prev: &Tensor2) -> Tensor3 {
-    Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
-        0.5 * x.get(bi, ti, di) + 0.5 * h_prev.get(bi, di)
-    })
 }
 
 fn init_z(x: &Tensor3, h_prev: &Tensor2, memory: &Tensor3) -> Tensor3 {
@@ -1641,6 +1819,24 @@ mod tests {
 
         assert!(after.0 < before.0);
         assert!(after.1 < before.1);
+    }
+
+    #[test]
+    fn memory_projection_preserves_delta_magnitude() {
+        let projection = MemoryProjection::new();
+        let x = Tensor3::zeros(1, 1, 2);
+        let z = Tensor3::zeros(1, 1, 2);
+        let h_prev = Tensor2::zeros(1, 2);
+        let h_curr = Tensor2 {
+            b: 1,
+            d: 2,
+            data: vec![0.3, 0.4],
+        };
+
+        let (_, values) = projection.project_entries(&x, &h_prev, &z, &h_curr);
+
+        assert!((values[0][0] - 0.3).abs() < 1.0e-6);
+        assert!((values[0][1] - 0.4).abs() < 1.0e-6);
     }
 
     #[test]
