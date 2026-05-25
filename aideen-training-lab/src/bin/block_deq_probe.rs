@@ -1,6 +1,7 @@
 use aideen_backbone::block_deq_model::{
     BlockDeqModel, BlockTrainConfig, DeqFieldMode, DeqMixerMode, FastValueMode,
-    FpmConditioningMode, FpmMode, FpmTargetMode, Tensor2,
+    FpmConditioningMode, FpmGateRewardMode, FpmMode, FpmRetrievalQualityMode, FpmTargetMode,
+    PreDeqInputContextMode, Tensor2,
 };
 use aideen_core::state::ArchitectureConfig;
 
@@ -79,6 +80,7 @@ fn main() {
     let train_slot_router = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_ROUTER", true);
     let train_cross_read = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_CROSS_READ", true);
     let train_fpm_operator = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_FPM_OPERATOR", true);
+    let train_pre_deq_context = env_bool("AIDEEN_BLOCK_DEQ_TRAIN_PRE_DEQ_CONTEXT", false);
     let decoder_lr = env_f32("AIDEEN_BLOCK_DEQ_DECODER_LR", 0.25);
     let embed_lr = env_f32("AIDEEN_BLOCK_DEQ_EMBED_LR", 0.05);
     let deq_lr = env_f32("AIDEEN_BLOCK_DEQ_DEQ_LR", 0.01);
@@ -87,6 +89,7 @@ fn main() {
     let router_lr = env_f32("AIDEEN_BLOCK_DEQ_ROUTER_LR", 0.01);
     let cross_read_lr = env_f32("AIDEEN_BLOCK_DEQ_CROSS_READ_LR", 0.01);
     let fpm_operator_lr = env_f32("AIDEEN_BLOCK_DEQ_FPM_OPERATOR_LR", 0.01);
+    let pre_deq_context_lr = env_f32("AIDEEN_BLOCK_DEQ_PRE_DEQ_CONTEXT_LR", 0.05);
     let gate_lr = env_f32("AIDEEN_BLOCK_DEQ_GATE_LR", 0.2);
     let memory_warmup_writes = env_usize("AIDEEN_BLOCK_DEQ_MEMORY_WARMUP_WRITES", 1);
     let memory_write_min_utility = env_f32("AIDEEN_BLOCK_DEQ_MEMORY_WRITE_MIN_UTILITY", 0.0);
@@ -95,9 +98,9 @@ fn main() {
         .map(|v| match v.trim().to_ascii_lowercase().as_str() {
             "-inf" | "-infinity" => f32::NEG_INFINITY,
             "inf" | "infinity" => f32::INFINITY,
-            other => other.parse::<f32>().unwrap_or(-0.25),
+            other => other.parse::<f32>().unwrap_or(0.25),
         })
-        .unwrap_or(-0.25);
+        .unwrap_or(0.25);
     let memory_retrieval_top_k = env_usize("AIDEEN_BLOCK_DEQ_MEMORY_TOP_K", 1);
     let memory_retrieval_min_cosine = env_f32("AIDEEN_BLOCK_DEQ_MEMORY_MIN_COSINE", 0.0);
     let memory_loss_weight_projection = env_f32("AIDEEN_BLOCK_DEQ_MEMORY_LOSS_PROJ", 1.0);
@@ -115,6 +118,19 @@ fn main() {
     let fpm_cond_total_steps = env_usize("AIDEEN_BLOCK_DEQ_FPM_COND_TOTAL_STEPS", steps);
     let fpm_trainable_gate = env_bool("AIDEEN_BLOCK_DEQ_FPM_TRAINABLE_GATE", false);
     let fpm_gate_lr = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_LR", 0.01);
+    let fpm_gate_reward_mode = std::env::var("AIDEEN_BLOCK_DEQ_FPM_GATE_REWARD_MODE")
+        .ok()
+        .map(|v| FpmGateRewardMode::from_str(&v))
+        .unwrap_or(FpmGateRewardMode::Original);
+    let fpm_marginal_admission = env_bool("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_ADMISSION", false);
+    let fpm_marginal_conflict_penalty =
+        env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_CONFLICT_PENALTY", 0.5);
+    let fpm_marginal_redundancy_penalty =
+        env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_REDUNDANCY_PENALTY", 0.25);
+    let fpm_marginal_novelty_bonus =
+        env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_NOVELTY_BONUS", 0.10);
+    let fpm_batch_weighting = env_bool("AIDEEN_BLOCK_DEQ_FPM_BATCH_WEIGHTING", false);
+    let fpm_batch_damping = env_bool("AIDEEN_BLOCK_DEQ_FPM_BATCH_DAMPING", false);
     let value_mode = std::env::var("AIDEEN_BLOCK_DEQ_VALUE_MODE")
         .ok()
         .map(|v| FastValueMode::parse(&v))
@@ -133,6 +149,14 @@ fn main() {
             DeqFieldMode::Slots => FpmConditioningMode::QueryState,
             DeqFieldMode::Block => FpmConditioningMode::TokenState,
         });
+    let pre_deq_input_context_mode = std::env::var("AIDEEN_BLOCK_DEQ_PRE_DEQ_INPUT_CONTEXT")
+        .ok()
+        .map(|v| PreDeqInputContextMode::parse(&v))
+        .unwrap_or(PreDeqInputContextMode::Raw);
+    let fpm_retrieval_quality_mode = std::env::var("AIDEEN_BLOCK_DEQ_FPM_RETRIEVAL_QUALITY")
+        .ok()
+        .map(|v| FpmRetrievalQualityMode::parse(&v))
+        .unwrap_or(FpmRetrievalQualityMode::Linear);
 
     let mut config = ArchitectureConfig {
         d_r: env_usize("AIDEEN_BLOCK_DEQ_D", 32),
@@ -163,6 +187,7 @@ fn main() {
         train_slot_router,
         train_cross_read,
         train_fpm_operator,
+        train_pre_deq_context,
         decoder_lr,
         embed_lr,
         deq_lr,
@@ -171,6 +196,7 @@ fn main() {
         router_lr,
         cross_read_lr,
         fpm_operator_lr,
+        pre_deq_context_lr,
         gate_lr,
         memory_warmup_writes,
         memory_write_min_utility,
@@ -187,6 +213,8 @@ fn main() {
         value_mode,
         fpm_target_mode,
         fpm_conditioning_mode,
+        pre_deq_input_context_mode,
+        fpm_retrieval_quality_mode,
         consolidate_fpm,
         fpm_conditional_gate,
         fpm_sim_low,
@@ -195,11 +223,19 @@ fn main() {
         fpm_cond_total_steps,
         fpm_trainable_gate,
         fpm_gate_lr,
+        fpm_gate_reward_mode: fpm_gate_reward_mode.clone(),
+        fpm_gate_gain: env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_GAIN", 100.0),
+        fpm_marginal_admission,
+        fpm_marginal_conflict_penalty,
+        fpm_marginal_redundancy_penalty,
+        fpm_marginal_novelty_bonus,
+        fpm_batch_weighting,
+        fpm_batch_damping,
     };
     let mut total_loss = 0.0f32;
     let mut total_tokens = 0usize;
-    println!(
-        "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={}",
+        println!(
+            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
         field_mode.label(),
         config.h_slots,
         projection_rank,
@@ -215,6 +251,7 @@ fn main() {
         value_mode.label(),
         fpm_target_mode.label(),
         fpm_conditioning_mode.label(),
+        pre_deq_input_context_mode.label(),
         train_decoder,
         train_embedding,
         train_deq_transition,
@@ -223,6 +260,7 @@ fn main() {
         train_slot_router,
         train_cross_read,
         train_fpm_operator,
+        train_pre_deq_context,
         decoder_lr,
         embed_lr,
         deq_lr,
@@ -231,6 +269,7 @@ fn main() {
         router_lr,
         cross_read_lr,
         fpm_operator_lr,
+        pre_deq_context_lr,
         gate_lr,
         memory_warmup_writes,
         memory_write_min_utility,
@@ -244,7 +283,10 @@ fn main() {
         fpm_min_utility,
         fpm_min_stability,
         fpm_consolidate_every,
-        consolidate_fpm
+        consolidate_fpm,
+        fpm_gate_reward_mode,
+        fpm_trainable_gate,
+        fpm_gate_lr,
     );
 
     // Read environment buckets
@@ -282,6 +324,65 @@ fn main() {
     let mut delta_early: Vec<f32> = Vec::new();
     let mut delta_mid: Vec<f32> = Vec::new();
     let mut delta_late: Vec<f32> = Vec::new();
+    let mut delta_fpm_pos_sum = 0.0f32;
+    let mut delta_fpm_pos_count = 0usize;
+    let mut delta_fpm_neg_sum = 0.0f32;
+    let mut delta_fpm_neg_count = 0usize;
+    let mut delta_fast_pos_sum = 0.0f32;
+    let mut delta_fast_pos_count = 0usize;
+    let mut delta_fast_neg_sum = 0.0f32;
+    let mut delta_fast_neg_count = 0usize;
+    let mut fpm_projected_sum = 0.0f32;
+    let mut fpm_candidate_sum = 0.0f32;
+    let mut fpm_candidate_accept_sum = 0.0f32;
+    let mut fpm_feed_size_sum = 0.0f32;
+    let mut fpm_consolidated_sum = 0.0f32;
+    let mut fpm_consolidation_accept_sum = 0.0f32;
+    let mut fpm_retrieval_sim_sum = 0.0f32;
+    let mut fpm_retrieval_loss_sum = 0.0f32;
+    let mut fpm_gate_mean_sum = 0.0f32;
+    let mut fpm_util_sum = 0.0f32;
+    let mut fpm_replay_util_sum = 0.0f32;
+    let mut fpm_write_score_sum = 0.0f32;
+    let mut fpm_target_rms_sum = 0.0f32;
+    let mut fpm_conditioning_rms_sum = 0.0f32;
+    let mut fpm_raw_op_rms_sum = 0.0f32;
+    let mut fpm_op_rms_sum = 0.0f32;
+    let mut memory_rms_sum = 0.0f32;
+    let mut fpm_gated_rms_sum = 0.0f32;
+    let mut fpm_component_rms_sum = 0.0f32;
+    let mut fpm_gated_to_retrieved_sum = 0.0f32;
+    let mut fpm_component_to_memory_sum = 0.0f32;
+    let mut fpm_target_cos_sum = 0.0f32;
+    let mut fpm_norm_mse_sum = 0.0f32;
+    let mut fpm_useful_high_mse_sum = 0.0f32;
+    let mut fpm_interf_sum = 0.0f32;
+    let mut fpm_marginal_score_sum = 0.0f32;
+    let mut fpm_candidate_conflict_sum = 0.0f32;
+    let mut fpm_candidate_novelty_sum = 0.0f32;
+    let mut fpm_candidate_redundancy_sum = 0.0f32;
+    let mut fpm_marginal_accept_sum = 0.0f32;
+    let mut fpm_interf_before_sum = 0.0f32;
+    let mut fpm_interf_after_sum = 0.0f32;
+    let mut fpm_group_count_sum = 0.0f32;
+    let mut fpm_group_size_sum = 0.0f32;
+    let mut fpm_group_value_cos_sum = 0.0f32;
+    let mut fpm_group_quality_sum = 0.0f32;
+    let mut fpm_group_lr_scale_sum = 0.0f32;
+    let mut fpm_group_lr_sum = 0.0f32;
+    let mut fpm_group_lr_damp_sum = 0.0f32;
+    let mut fpm_group_damped_lr_sum = 0.0f32;
+    let mut pre_deq_input_rms_sum = 0.0f32;
+    let mut pre_deq_input_cos_sum = 0.0f32;
+    let mut pre_deq_input_shift_sum = 0.0f32;
+    let mut pre_deq_alpha_entity_sum = 0.0f32;
+    let mut pre_deq_entity_entropy_sum = 0.0f32;
+    let mut pre_deq_entity_util_std_sum = 0.0f32;
+    let mut pre_deq_entity_collapse_sum = 0.0f32;
+    let mut pre_deq_entity_top1_sum = 0.0f32;
+    let mut pre_deq_entity_readback_cos_sum = 0.0f32;
+    let mut pre_deq_entity_delta_rms_sum = 0.0f32;
+    let mut pre_deq_context_train_loss_sum = 0.0f32;
     let first_third = steps / 3;
     let second_third = 2 * steps / 3;
 
@@ -290,13 +391,64 @@ fn main() {
         let step_out =
             model.train_block_step(&tokens, batch, block_len, &h_curr, step, &train_config);
         let metrics = step_out.metrics;
+        fpm_projected_sum += metrics.fpm_projected_count as f32;
+        fpm_candidate_sum += metrics.fpm_candidate_count as f32;
+        fpm_candidate_accept_sum += metrics.fpm_candidate_accept_rate;
+        fpm_feed_size_sum += metrics.fpm_feed_count as f32;
+        fpm_consolidated_sum += metrics.fpm_consolidated_count as f32;
+        fpm_consolidation_accept_sum += metrics.fpm_consolidation_accept_rate;
+        fpm_retrieval_sim_sum += metrics.fpm_retrieval_similarity;
+        fpm_retrieval_loss_sum += metrics.fpm_retrieval_loss;
+        fpm_gate_mean_sum += metrics.fpm_gate_mean;
+        fpm_util_sum += metrics.fpm_utility;
+        fpm_replay_util_sum += metrics.fpm_replay_utility;
+        fpm_write_score_sum += metrics.fpm_write_score;
+        fpm_target_rms_sum += metrics.fpm_target_rms;
+        fpm_conditioning_rms_sum += metrics.fpm_conditioning_rms;
+        fpm_raw_op_rms_sum += metrics.fpm_raw_operator_delta_rms;
+        fpm_op_rms_sum += metrics.fpm_operator_delta_rms;
+        memory_rms_sum += metrics.memory_rms;
+        fpm_gated_rms_sum += metrics.fpm_gated_rms;
+        fpm_component_rms_sum += metrics.fpm_memory_component_rms;
+        fpm_gated_to_retrieved_sum += metrics.fpm_gated_to_retrieved_ratio;
+        fpm_component_to_memory_sum += metrics.fpm_component_to_memory_ratio;
+        fpm_target_cos_sum += metrics.fpm_operator_target_cosine;
+        fpm_norm_mse_sum += metrics.fpm_operator_norm_mse;
+        fpm_useful_high_mse_sum += metrics.fpm_useful_high_mse;
+        fpm_interf_sum += metrics.fpm_interference_score;
+        fpm_marginal_score_sum += metrics.fpm_marginal_score_mean;
+        fpm_candidate_conflict_sum += metrics.fpm_candidate_conflict_mean;
+        fpm_candidate_novelty_sum += metrics.fpm_candidate_novelty_mean;
+        fpm_candidate_redundancy_sum += metrics.fpm_candidate_redundancy_mean;
+        fpm_marginal_accept_sum += metrics.fpm_marginal_accept_rate;
+        fpm_interf_before_sum += metrics.fpm_interference_before;
+        fpm_interf_after_sum += metrics.fpm_interference_after;
+        fpm_group_count_sum += metrics.fpm_group_count as f32;
+        fpm_group_size_sum += metrics.fpm_group_size_mean;
+        fpm_group_value_cos_sum += metrics.fpm_group_value_cosine_mean;
+        fpm_group_quality_sum += metrics.fpm_group_quality_mean;
+        fpm_group_lr_scale_sum += metrics.fpm_group_lr_scale_mean;
+        fpm_group_lr_sum += metrics.fpm_group_lr_mean;
+        fpm_group_lr_damp_sum += metrics.fpm_group_lr_damp_mean;
+        fpm_group_damped_lr_sum += metrics.fpm_group_damped_lr_mean;
+        pre_deq_input_rms_sum += metrics.pre_deq_input_rms;
+        pre_deq_input_cos_sum += metrics.pre_deq_input_cosine;
+        pre_deq_input_shift_sum += metrics.pre_deq_input_shift_rms;
+        pre_deq_alpha_entity_sum += metrics.pre_deq_alpha_entity;
+        pre_deq_entity_entropy_sum += metrics.pre_deq_entity_entropy;
+        pre_deq_entity_util_std_sum += metrics.pre_deq_entity_utilization_std;
+        pre_deq_entity_collapse_sum += metrics.pre_deq_entity_collapse_ratio;
+        pre_deq_entity_top1_sum += metrics.pre_deq_entity_top1_confidence;
+        pre_deq_entity_readback_cos_sum += metrics.pre_deq_entity_readback_cosine;
+        pre_deq_entity_delta_rms_sum += metrics.pre_deq_entity_delta_rms;
+        pre_deq_context_train_loss_sum += metrics.pre_deq_context_train_loss;
         total_loss += metrics.loss_pre * (batch * block_len) as f32;
         total_tokens += batch * block_len;
         h_curr = step_out.h_curr;
 
         if train_decoder {
             println!(
-                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} fast_utility={:.4} fpm_utility={:.4} mem_write_score={:.4} fpm_write_score={:.4} mem_write={} fast_entries={} fpm_feed={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} fast_merge={:.3e} key_sim={:.3e} fast_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} fpm_sim={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} mem_proj_loss={:.3e} fast_loss={:.3e} fpm_loss={:.3e} fused_loss={:.3e} proj=({:.3e},{:.3e},{:.3e}) routing=({:.3e},{:.3e},{:.3e},{:.3e},{:.3e}) mix={:?} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e} fpm_feed_count={} fpm_cand={} fpm_cons={} fpm_cons_rate={:.3e} fpm_replay_util={:.3e} fast_ws_mean={:.3e} fast_ws_max={:.3e} feed_s_mean={:.3e} feed_s_max={:.3e} fpm_tgt_rms={:.3e} fpm_op_rms={:.3e} fpm_interf={:.3e}",
+                "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} fast_utility={:.4} fpm_utility={:.4} mem_write_score={:.4} fpm_write_score={:.4} mem_write={} fast_entries={} fpm_feed={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} fast_merge={:.3e} key_sim={:.3e} fast_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} fpm_sim={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} mem_proj_loss={:.3e} fast_loss={:.3e} fpm_loss={:.3e} fused_loss={:.3e} proj=({:.3e},{:.3e},{:.3e}) routing=({:.3e},{:.3e},{:.3e},{:.3e},{:.3e}) mix={:?} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e} fpm_proj={} fpm_feed_count={} fpm_cand={} fpm_acc={:.3e} fpm_cons={} fpm_cons_rate={:.3e} fpm_replay_util={:.3e} fast_ws_mean={:.3e} fast_ws_max={:.3e} feed_s_mean={:.3e} feed_s_max={:.3e} fpm_tgt_rms={:.3e} fpm_cond_rms={:.3e} fpm_raw_op_rms={:.3e} fpm_op_rms={:.3e} fpm_interf={:.3e}",
                 step,
                 metrics.loss_pre,
                 metrics.loss_train,
@@ -346,8 +498,10 @@ fn main() {
                 metrics.h_rms,
                 metrics.grad_z_rms,
                 metrics.embed_grad_rms,
+                metrics.fpm_projected_count,
                 metrics.fpm_feed_count,
                 metrics.fpm_candidate_count,
+                metrics.fpm_candidate_accept_rate,
                 metrics.fpm_consolidated_count,
                 metrics.fpm_consolidation_accept_rate,
                 metrics.fpm_replay_utility,
@@ -356,12 +510,14 @@ fn main() {
                 metrics.fpm_feed_score_mean,
                 metrics.fpm_feed_score_max,
                 metrics.fpm_target_rms,
+                metrics.fpm_conditioning_rms,
+                metrics.fpm_raw_operator_delta_rms,
                 metrics.fpm_operator_delta_rms,
                 metrics.fpm_interference_score
             );
         } else {
             println!(
-                "step={} loss={:.4} mem_utility={:.4} fast_utility={:.4} fpm_utility={:.4} mem_write_score={:.4} fpm_write_score={:.4} mem_write={} fast_entries={} fpm_feed={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} fast_merge={:.3e} key_sim={:.3e} fast_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} fpm_sim={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} mem_proj_loss={:.3e} fast_loss={:.3e} fpm_loss={:.3e} fused_loss={:.3e} proj=({:.3e},{:.3e},{:.3e}) routing=({:.3e},{:.3e},{:.3e},{:.3e},{:.3e}) mix={:?} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} fpm_feed_count={} fpm_cand={} fpm_cons={} fpm_cons_rate={:.3e} fpm_replay_util={:.3e} fast_ws_mean={:.3e} fast_ws_max={:.3e} feed_s_mean={:.3e} feed_s_max={:.3e} fpm_tgt_rms={:.3e} fpm_op_rms={:.3e} fpm_interf={:.3e}",
+                "step={} loss={:.4} mem_utility={:.4} fast_utility={:.4} fpm_utility={:.4} mem_write_score={:.4} fpm_write_score={:.4} mem_write={} fast_entries={} fpm_feed={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} fast_merge={:.3e} key_sim={:.3e} fast_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} fpm_sim={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} mem_proj_loss={:.3e} fast_loss={:.3e} fpm_loss={:.3e} fused_loss={:.3e} proj=({:.3e},{:.3e},{:.3e}) routing=({:.3e},{:.3e},{:.3e},{:.3e},{:.3e}) mix={:?} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} fpm_proj={} fpm_feed_count={} fpm_cand={} fpm_acc={:.3e} fpm_cons={} fpm_cons_rate={:.3e} fpm_replay_util={:.3e} fast_ws_mean={:.3e} fast_ws_max={:.3e} feed_s_mean={:.3e} feed_s_max={:.3e} fpm_tgt_rms={:.3e} fpm_cond_rms={:.3e} fpm_raw_op_rms={:.3e} fpm_op_rms={:.3e} fpm_interf={:.3e}",
                 step,
                 metrics.loss_pre,
                 metrics.memory_utility,
@@ -407,8 +563,10 @@ fn main() {
                 metrics.fast_gate_mean,
                 metrics.fpm_gate_mean,
                 metrics.h_rms,
+                metrics.fpm_projected_count,
                 metrics.fpm_feed_count,
                 metrics.fpm_candidate_count,
+                metrics.fpm_candidate_accept_rate,
                 metrics.fpm_consolidated_count,
                 metrics.fpm_consolidation_accept_rate,
                 metrics.fpm_replay_utility,
@@ -417,6 +575,8 @@ fn main() {
                 metrics.fpm_feed_score_mean,
                 metrics.fpm_feed_score_max,
                 metrics.fpm_target_rms,
+                metrics.fpm_conditioning_rms,
+                metrics.fpm_raw_operator_delta_rms,
                 metrics.fpm_operator_delta_rms,
                 metrics.fpm_interference_score
             );
@@ -425,14 +585,38 @@ fn main() {
         let fpm_util = metrics.fpm_utility;
         b_total.add(fpm_util);
         // log per-step gate diagnostics when trainable gate is active
-        if fpm_trainable_gate {
+    if fpm_trainable_gate {
+        println!(
+            "gate_diag step={} reward_mode={:?} heuristic_m={:.4} learned_delta={:+.4} multiplier={:.4} reward_ema={:.6} policy_reward={:+.6} cond_baseline={:+.6} g_m={:+.6} g_u={:+.6} lambda={:.6}",
+            step,
+            fpm_gate_reward_mode,
+            metrics.fpm_gate_heuristic_m,
+            metrics.fpm_gate_learned_delta,
+            metrics.fpm_gate_multiplier,
+            model.fpm_gate_reward_ema,
+            metrics.fpm_gate_policy_reward,
+            metrics.fpm_gate_cond_baseline,
+            metrics.fpm_gate_g_m,
+            metrics.fpm_gate_g_u,
+            metrics.fpm_gate_lambda,
+        );
+        // Phase 6E: conditional advantage routing diagnostics
+        if matches!(
+            fpm_gate_reward_mode,
+            FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced
+        ) {
             println!(
-                "gate_diag step={} heuristic_m={:.4} learned_delta={:+.4} multiplier={:.4}",
+                "cond_adv_ema step={} ema_pos_fast={:+.6} ema_neg_fast={:+.6} ema_high_sim={:+.6} ema_low_sim={:+.6} ema_early={:+.6} ema_mid={:+.6} ema_late={:+.6}",
                 step,
-                metrics.fpm_gate_heuristic_m,
-                metrics.fpm_gate_learned_delta,
-                metrics.fpm_gate_multiplier,
+                model.fpm_gate_ema_pos_fast,
+                model.fpm_gate_ema_neg_fast,
+                model.fpm_gate_ema_high_sim,
+                model.fpm_gate_ema_low_sim,
+                model.fpm_gate_ema_early,
+                model.fpm_gate_ema_mid,
+                model.fpm_gate_ema_late,
             );
+        }
             let d = metrics.fpm_gate_learned_delta;
             delta_sum += d;
             delta_abs_sum += d.abs();
@@ -440,10 +624,24 @@ fn main() {
             delta_min = delta_min.min(d);
             delta_max = delta_max.max(d);
             delta_count += 1;
-            if d > 0.01 {
+            if d > 0.0 {
                 delta_pos_count += 1;
-            } else if d < -0.01 {
+            } else if d < 0.0 {
                 delta_neg_count += 1;
+            }
+            if metrics.fpm_utility > 0.0 {
+                delta_fpm_pos_sum += d;
+                delta_fpm_pos_count += 1;
+            } else if metrics.fpm_utility < 0.0 {
+                delta_fpm_neg_sum += d;
+                delta_fpm_neg_count += 1;
+            }
+            if metrics.fast_utility > 0.0 {
+                delta_fast_pos_sum += d;
+                delta_fast_pos_count += 1;
+            } else {
+                delta_fast_neg_sum += d;
+                delta_fast_neg_count += 1;
             }
             if step < first_third {
                 delta_early.push(d);
@@ -587,7 +785,183 @@ fn main() {
         println!("  w_stage           = {:+.6}", model.fpm_gate_w_stage);
         println!("  w_op_rms          = {:+.6}", model.fpm_gate_w_op_rms);
         println!("  w_gate_curr       = {:+.6}", model.fpm_gate_w_gate_curr);
+        println!("  reward_ema        = {:+.6}", model.fpm_gate_reward_ema);
+        if matches!(
+            fpm_gate_reward_mode,
+            FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced
+        ) {
+            let delta_when_fpm_pos = if delta_fpm_pos_count > 0 {
+                delta_fpm_pos_sum / delta_fpm_pos_count as f32
+            } else {
+                0.0
+            };
+            let delta_when_fpm_neg = if delta_fpm_neg_count > 0 {
+                delta_fpm_neg_sum / delta_fpm_neg_count as f32
+            } else {
+                0.0
+            };
+            let delta_when_fast_pos = if delta_fast_pos_count > 0 {
+                delta_fast_pos_sum / delta_fast_pos_count as f32
+            } else {
+                0.0
+            };
+            let delta_when_fast_neg = if delta_fast_neg_count > 0 {
+                delta_fast_neg_sum / delta_fast_neg_count as f32
+            } else {
+                0.0
+            };
+            println!("--- Phase 6E Routing Diagnostics ---");
+            println!("delta_when_fpm_pos={:+.6}", delta_when_fpm_pos);
+            println!("delta_when_fpm_neg={:+.6}", delta_when_fpm_neg);
+            println!(
+                "delta_good_minus_bad={:+.6}",
+                delta_when_fpm_pos - delta_when_fpm_neg
+            );
+            println!("delta_when_fast_pos={:+.6}", delta_when_fast_pos);
+            println!("delta_when_fast_neg={:+.6}", delta_when_fast_neg);
+        }
     }
+    let steps_f = steps.max(1) as f32;
+    let fpm_proj_avg = fpm_projected_sum / steps_f;
+    let fpm_cand_avg = fpm_candidate_sum / steps_f;
+    let fpm_accept_avg = fpm_candidate_accept_sum / steps_f;
+    let fpm_feed_avg = fpm_feed_size_sum / steps_f;
+    let fpm_cons_avg = fpm_consolidated_sum / steps_f;
+    let fpm_cons_accept_avg = fpm_consolidation_accept_sum / steps_f;
+    let fpm_retr_sim_avg = fpm_retrieval_sim_sum / steps_f;
+    let fpm_retr_loss_avg = fpm_retrieval_loss_sum / steps_f;
+    let fpm_gate_avg = fpm_gate_mean_sum / steps_f;
+    let fpm_util_avg = fpm_util_sum / steps_f;
+    let fpm_replay_avg = fpm_replay_util_sum / steps_f;
+    let fpm_write_avg = fpm_write_score_sum / steps_f;
+    let fpm_target_rms_avg = fpm_target_rms_sum / steps_f;
+    let fpm_conditioning_rms_avg = fpm_conditioning_rms_sum / steps_f;
+    let fpm_raw_op_rms_avg = fpm_raw_op_rms_sum / steps_f;
+    let fpm_op_rms_avg = fpm_op_rms_sum / steps_f;
+    let memory_rms_avg = memory_rms_sum / steps_f;
+    let fpm_gated_rms_avg = fpm_gated_rms_sum / steps_f;
+    let fpm_component_rms_avg = fpm_component_rms_sum / steps_f;
+    let fpm_gated_to_retrieved_avg = fpm_gated_to_retrieved_sum / steps_f;
+    let fpm_component_to_memory_avg = fpm_component_to_memory_sum / steps_f;
+    let fpm_target_cos_avg = fpm_target_cos_sum / steps_f;
+    let fpm_norm_mse_avg = fpm_norm_mse_sum / steps_f;
+    let fpm_useful_high_mse_rate = fpm_useful_high_mse_sum / steps_f;
+    let fpm_interf_avg = fpm_interf_sum / steps_f;
+    let fpm_marginal_score_avg = fpm_marginal_score_sum / steps_f;
+    let fpm_candidate_conflict_avg = fpm_candidate_conflict_sum / steps_f;
+    let fpm_candidate_novelty_avg = fpm_candidate_novelty_sum / steps_f;
+    let fpm_candidate_redundancy_avg = fpm_candidate_redundancy_sum / steps_f;
+    let fpm_marginal_accept_avg = fpm_marginal_accept_sum / steps_f;
+    let fpm_interf_before_avg = fpm_interf_before_sum / steps_f;
+    let fpm_interf_after_avg = fpm_interf_after_sum / steps_f;
+    let fpm_group_count_avg = fpm_group_count_sum / steps_f;
+    let fpm_group_size_avg = fpm_group_size_sum / steps_f;
+    let fpm_group_value_cos_avg = fpm_group_value_cos_sum / steps_f;
+    let fpm_group_quality_avg = fpm_group_quality_sum / steps_f;
+    let fpm_group_lr_scale_avg = fpm_group_lr_scale_sum / steps_f;
+    let fpm_group_lr_avg = fpm_group_lr_sum / steps_f;
+    let fpm_group_lr_damp_avg = fpm_group_lr_damp_sum / steps_f;
+    let fpm_group_damped_lr_avg = fpm_group_damped_lr_sum / steps_f;
+    let pre_deq_input_rms_avg = pre_deq_input_rms_sum / steps_f;
+    let pre_deq_input_cos_avg = pre_deq_input_cos_sum / steps_f;
+    let pre_deq_input_shift_avg = pre_deq_input_shift_sum / steps_f;
+    let pre_deq_alpha_entity_avg = pre_deq_alpha_entity_sum / steps_f;
+    let pre_deq_entity_entropy_avg = pre_deq_entity_entropy_sum / steps_f;
+    let pre_deq_entity_util_std_avg = pre_deq_entity_util_std_sum / steps_f;
+    let pre_deq_entity_collapse_avg = pre_deq_entity_collapse_sum / steps_f;
+    let pre_deq_entity_top1_avg = pre_deq_entity_top1_sum / steps_f;
+    let pre_deq_entity_readback_cos_avg = pre_deq_entity_readback_cos_sum / steps_f;
+    let pre_deq_entity_delta_rms_avg = pre_deq_entity_delta_rms_sum / steps_f;
+    let pre_deq_context_train_loss_avg = pre_deq_context_train_loss_sum / steps_f;
+    let fpm_rms_ratio = if fpm_target_rms_avg > 0.0 {
+        fpm_op_rms_avg / fpm_target_rms_avg
+    } else {
+        0.0
+    };
+    let fpm_cond_to_target_ratio = if fpm_target_rms_avg > 0.0 {
+        fpm_conditioning_rms_avg / fpm_target_rms_avg
+    } else {
+        0.0
+    };
+    let fpm_raw_to_cond_ratio = if fpm_conditioning_rms_avg > 0.0 {
+        fpm_raw_op_rms_avg / fpm_conditioning_rms_avg
+    } else {
+        0.0
+    };
+    println!("--- FPM Pipeline Diagnostics ---");
+    println!(
+        "  pipeline_counts: projected_per_step={:.3} admitted_per_step={:.3} admit_rate={:.3} feed_size_avg={:.3} consolidated_per_step={:.3} cons_accept_rate={:.3}",
+        fpm_proj_avg, fpm_cand_avg, fpm_accept_avg, fpm_feed_avg, fpm_cons_avg, fpm_cons_accept_avg
+    );
+    println!(
+        "  pipeline_scores: write_score_avg={:+.6} replay_util_avg={:+.6} retrieval_sim_avg={:.6} retrieval_loss_avg={:.6} utility_avg={:+.6}",
+        fpm_write_avg, fpm_replay_avg, fpm_retr_sim_avg, fpm_retr_loss_avg, fpm_util_avg
+    );
+    println!(
+        "  pipeline_shapes: target_rms_avg={:.6} conditioning_rms_avg={:.6} cond_to_target_rms={:.6} raw_op_rms_avg={:.6} raw_to_cond_rms={:.6} op_rms_avg={:.6} op_to_target_rms={:.6} interference_avg={:.6} gate_mean_avg={:.6}",
+        fpm_target_rms_avg, fpm_conditioning_rms_avg, fpm_cond_to_target_ratio, fpm_raw_op_rms_avg, fpm_raw_to_cond_ratio, fpm_op_rms_avg, fpm_rms_ratio, fpm_interf_avg, fpm_gate_avg
+    );
+    println!("--- FPM Signal Flow Diagnostics ---");
+    println!(
+        "  signal_flow: raw_op_rms={:.6} retrieved_rms={:.6} gated_rms={:.6} memory_component_rms={:.6} memory_rms={:.6}",
+        fpm_raw_op_rms_avg, fpm_op_rms_avg, fpm_gated_rms_avg, fpm_component_rms_avg, memory_rms_avg
+    );
+    println!(
+        "  signal_ratios: gated_to_retrieved={:.6} component_to_memory={:.6} ce_gain_no_fpm={:+.6}",
+        fpm_gated_to_retrieved_avg, fpm_component_to_memory_avg, fpm_util_avg
+    );
+    println!("--- FPM Utility Alignment Diagnostics ---");
+    println!(
+        "  utility_alignment: target_cosine={:+.6} norm_mse={:.6} useful_high_mse_rate={:.6}",
+        fpm_target_cos_avg, fpm_norm_mse_avg, fpm_useful_high_mse_rate
+    );
+    println!("--- Pre-DEQ Input Context Diagnostics ---");
+    println!(
+        "  pre_deq_input: mode={} input_rms={:.6} input_raw_cosine={:+.6} input_shift_rms={:.6} alpha_entity={:+.6} train_loss={:.6}",
+        pre_deq_input_context_mode.label(),
+        pre_deq_input_rms_avg,
+        pre_deq_input_cos_avg,
+        pre_deq_input_shift_avg,
+        pre_deq_alpha_entity_avg,
+        pre_deq_context_train_loss_avg,
+    );
+    println!(
+        "  pre_deq_entity: entropy={:.6} util_std={:.6} collapse={:.6} top1={:.6} readback_cosine={:+.6} delta_rms={:.6}",
+        pre_deq_entity_entropy_avg,
+        pre_deq_entity_util_std_avg,
+        pre_deq_entity_collapse_avg,
+        pre_deq_entity_top1_avg,
+        pre_deq_entity_readback_cos_avg,
+        pre_deq_entity_delta_rms_avg,
+    );
+    println!("--- Phase 7A Marginal Admission Diagnostics ---");
+    println!(
+        "  marginal_admission: enabled={} marginal_score_avg={:+.6} conflict_avg={:.6} novelty_avg={:.6} redundancy_avg={:.6} marginal_accept_rate={:.6}",
+        fpm_marginal_admission,
+        fpm_marginal_score_avg,
+        fpm_candidate_conflict_avg,
+        fpm_candidate_novelty_avg,
+        fpm_candidate_redundancy_avg,
+        fpm_marginal_accept_avg,
+    );
+    println!(
+        "  marginal_interference: before={:.6} after={:.6} delta={:+.6}",
+        fpm_interf_before_avg,
+        fpm_interf_after_avg,
+        fpm_interf_after_avg - fpm_interf_before_avg
+    );
+    println!("--- Phase 7B Batch Weighting Calibration ---");
+    println!(
+        "  group_weighting_probe: groups_per_step={:.3} group_size_avg={:.3} value_cosine_avg={:+.6} group_quality_avg={:.6} lr_scale_probe_avg={:.6} lr_probe_avg={:.6} lr_damp_probe_avg={:.6} damped_lr_probe_avg={:.6}",
+        fpm_group_count_avg,
+        fpm_group_size_avg,
+        fpm_group_value_cos_avg,
+        fpm_group_quality_avg,
+        fpm_group_lr_scale_avg,
+        fpm_group_lr_avg,
+        fpm_group_lr_damp_avg,
+        fpm_group_damped_lr_avg,
+    );
 }
 
 fn make_tokens(batch: usize, block_len: usize, step: usize, vocab: usize) -> Vec<u32> {

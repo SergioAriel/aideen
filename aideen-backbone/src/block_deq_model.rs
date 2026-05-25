@@ -155,8 +155,21 @@ pub struct RoutingDiagnostics {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct PreDeqEntityDiagnostics {
+    pub entropy: f32,
+    pub utilization_std: f32,
+    pub collapse_ratio: f32,
+    pub top1_confidence: f32,
+    pub readback_cosine: f32,
+    pub delta_rms: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RetrievalStats {
     pub mean_similarity: f32,
+    pub mean_conditioning_rms: f32,
+    pub mean_raw_delta_rms: f32,
+    pub mean_post_delta_rms: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +208,16 @@ pub struct ModelBlockOutput {
     pub fpm_gate_mean: f32,
     pub fast_retrieval_similarity: f32,
     pub fpm_retrieval_similarity: f32,
+    pub fpm_conditioning_rms: f32,
+    pub fpm_raw_delta_rms: f32,
+    pub fpm_post_delta_rms: f32,
+    pub memory_rms: f32,
+    pub fpm_gated_rms: f32,
+    pub fpm_memory_component_rms: f32,
+    pub pre_deq_input_rms: f32,
+    pub pre_deq_input_cosine: f32,
+    pub pre_deq_input_shift_rms: f32,
+    pub pre_deq_entity_diagnostics: PreDeqEntityDiagnostics,
     pub projection_diagnostics: ProjectionDiagnostics,
     pub routing_diagnostics: RoutingDiagnostics,
 }
@@ -269,6 +292,8 @@ impl FastValueMode {
 /// Instead, the latent prototype bank stores stable, fixed-point-derived transition operators
 /// that assist step-wise trajectory contractivity.
 /// - The default experimental target is `SmoothedDeltaH` = 0.85 * (h_curr - h_prev).
+/// - `ScaledDeltaH` keeps the semantic direction of delta_h but expresses it in the
+///   operator conditioning scale, so it can test target/conditioning contract alignment.
 /// - Storing raw token states (z*) or slot summaries absolute values is kept strictly as off-by-default debug modes
 ///   as they introduce massive representation scaling pressure that regresses perplexity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +303,8 @@ pub enum FpmTargetMode {
     SlotSummary,
     SlotSummaryDeltaH,
     SmoothedDeltaH,
+    ScaledDeltaH,
+    UtilityAlignedDelta,
     HybridPhysical,
 }
 
@@ -289,6 +316,10 @@ impl FpmTargetMode {
             "summary" | "slot_summary" | "ss" => Self::SlotSummary,
             "summary_delta" | "summary_delta_h" | "ss_dh" => Self::SlotSummaryDeltaH,
             "smoothed" | "smoothed_delta_h" | "sdh" => Self::SmoothedDeltaH,
+            "scaled" | "scaled_delta_h" | "scale_delta_h" | "scdh" => Self::ScaledDeltaH,
+            "utility" | "utility_aligned" | "utility_aligned_delta" | "uad" => {
+                Self::UtilityAlignedDelta
+            }
             "hybrid" | "hybrid_physical" | "hp" => Self::HybridPhysical,
             _ => Self::DeltaH, // DeltaH is now default
         }
@@ -301,6 +332,8 @@ impl FpmTargetMode {
             Self::SlotSummary => "slot_summary",
             Self::SlotSummaryDeltaH => "slot_summary_delta_h",
             Self::SmoothedDeltaH => "smoothed_delta_h",
+            Self::ScaledDeltaH => "scaled_delta_h",
+            Self::UtilityAlignedDelta => "utility_aligned_delta",
             Self::HybridPhysical => "hybrid_physical",
         }
     }
@@ -327,6 +360,59 @@ impl FpmConditioningMode {
             Self::TokenState => "token_state",
             Self::QueryState => "query_state",
             Self::QueryTokenBlend => "query_token_blend",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreDeqInputContextMode {
+    Raw,
+    ResidualEntity,
+    ResidualCompetitiveEntity,
+}
+
+impl PreDeqInputContextMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "entity" | "entity_residual" | "residual_entity" | "pre_deq_entity" => {
+                Self::ResidualEntity
+            }
+            "competitive_entity"
+            | "entity_competitive"
+            | "residual_competitive_entity"
+            | "residual_entity_competitive"
+            | "pre_deq_competitive_entity" => Self::ResidualCompetitiveEntity,
+            _ => Self::Raw,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::ResidualEntity => "residual_entity",
+            Self::ResidualCompetitiveEntity => "residual_competitive_entity",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpmRetrievalQualityMode {
+    Linear,
+    Sqrt,
+}
+
+impl FpmRetrievalQualityMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sqrt" | "root" | "sqrt_quality" => Self::Sqrt,
+            _ => Self::Linear,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Sqrt => "sqrt",
         }
     }
 }
@@ -395,6 +481,7 @@ pub struct BlockTrainConfig {
     pub train_slot_router: bool,
     pub train_cross_read: bool,
     pub train_fpm_operator: bool,
+    pub train_pre_deq_context: bool,
     pub decoder_lr: f32,
     pub embed_lr: f32,
     pub deq_lr: f32,
@@ -403,6 +490,7 @@ pub struct BlockTrainConfig {
     pub router_lr: f32,
     pub cross_read_lr: f32,
     pub fpm_operator_lr: f32,
+    pub pre_deq_context_lr: f32,
     pub gate_lr: f32,
     pub memory_warmup_writes: usize,
     pub memory_write_min_utility: f32,
@@ -419,6 +507,8 @@ pub struct BlockTrainConfig {
     pub value_mode: FastValueMode,
     pub fpm_target_mode: FpmTargetMode,
     pub fpm_conditioning_mode: FpmConditioningMode,
+    pub pre_deq_input_context_mode: PreDeqInputContextMode,
+    pub fpm_retrieval_quality_mode: FpmRetrievalQualityMode,
     pub consolidate_fpm: bool,
     pub fpm_conditional_gate: bool,
     pub fpm_sim_low: f32,
@@ -428,6 +518,49 @@ pub struct BlockTrainConfig {
     // Phase 6A: trainable residual gate
     pub fpm_trainable_gate: bool,
     pub fpm_gate_lr: f32,
+    // Phase 6D: reward calibration mode
+    pub fpm_gate_reward_mode: FpmGateRewardMode,
+    // Phase 6D-bis: gradient gain to compensate for small policy_reward magnitude
+    // (default 100.0: scales g_m so that updates are effective even when fpm_utility ~1e-3)
+    pub fpm_gate_gain: f32,
+    // Phase 7A: optional marginal admission over the existing FPM feed/prototype set.
+    pub fpm_marginal_admission: bool,
+    pub fpm_marginal_conflict_penalty: f32,
+    pub fpm_marginal_redundancy_penalty: f32,
+    pub fpm_marginal_novelty_bonus: f32,
+    pub fpm_batch_weighting: bool,
+    pub fpm_batch_damping: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FpmGateRewardMode {
+    /// A: reward = fpm_utility (pure directional signal)
+    UtilityOnly,
+    /// B: reward = fpm_utility / (fast_retrieval_loss + fpm_retrieval_loss + 1e-6)
+    Normalized,
+    /// C: reward = fpm_utility - running_mean_fpm_utility (relative to own baseline)
+    RelativeToBaseline,
+    /// D: reward = fpm_utility - conditional_baseline (conditional advantage)
+    ConditionalAdvantage,
+    /// E: conditional advantage with harm-balanced negative updates to prevent global opening.
+    ConditionalBalanced,
+    /// Original (Phase 6C): reward = fpm_utility - fast_retrieval_loss
+    Original,
+}
+
+impl FpmGateRewardMode {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "utility_only" | "a" => Self::UtilityOnly,
+            "normalized" | "b" => Self::Normalized,
+            "relative" | "c" => Self::RelativeToBaseline,
+            "conditional" | "conditional_advantage" | "advantage" | "d" => Self::ConditionalAdvantage,
+            "balanced" | "conditional_balanced" | "balanced_advantage" | "e" => {
+                Self::ConditionalBalanced
+            }
+            _ => Self::Original,
+        }
+    }
 }
 
 impl Default for BlockTrainConfig {
@@ -448,6 +581,7 @@ impl Default for BlockTrainConfig {
             train_slot_router: true,
             train_cross_read: true,
             train_fpm_operator: true,
+            train_pre_deq_context: false,
             decoder_lr: 0.25,
             embed_lr: 0.05,
             deq_lr: 0.01,
@@ -456,10 +590,11 @@ impl Default for BlockTrainConfig {
             router_lr: 0.01,
             cross_read_lr: 0.01,
             fpm_operator_lr: 0.01,
+            pre_deq_context_lr: 0.05,
             gate_lr: 0.2,
             memory_warmup_writes: 1,
             memory_write_min_utility: 0.0,
-            fpm_feed_min_score: -0.25,
+            fpm_feed_min_score: 0.25,
             memory_retrieval_top_k: 1,
             memory_retrieval_min_cosine: 0.0,
             memory_loss_weight_projection: 1.0,
@@ -472,6 +607,8 @@ impl Default for BlockTrainConfig {
             value_mode: FastValueMode::DeltaH,
             fpm_target_mode: FpmTargetMode::SmoothedDeltaH, // Default target is SmoothedDeltaH
             fpm_conditioning_mode: FpmConditioningMode::TokenState,
+            pre_deq_input_context_mode: PreDeqInputContextMode::Raw,
+            fpm_retrieval_quality_mode: FpmRetrievalQualityMode::Linear,
             consolidate_fpm: false,
             fpm_conditional_gate: false,
             fpm_sim_low: 0.50,
@@ -480,6 +617,14 @@ impl Default for BlockTrainConfig {
             fpm_cond_total_steps: 32,
             fpm_trainable_gate: false,
             fpm_gate_lr: 0.01,
+            fpm_gate_reward_mode: FpmGateRewardMode::Original,
+            fpm_gate_gain: 100.0,
+            fpm_marginal_admission: false,
+            fpm_marginal_conflict_penalty: 0.5,
+            fpm_marginal_redundancy_penalty: 0.25,
+            fpm_marginal_novelty_bonus: 0.10,
+            fpm_batch_weighting: false,
+            fpm_batch_damping: false,
         }
     }
 }
@@ -495,6 +640,8 @@ impl BlockTrainConfig {
             config.value_mode = FastValueMode::TokenZDeltaHSlotSummary;
             config.fpm_target_mode = FpmTargetMode::SmoothedDeltaH; // Default experimental mode
             config.fpm_conditioning_mode = FpmConditioningMode::QueryState;
+            config.pre_deq_input_context_mode = PreDeqInputContextMode::Raw;
+            config.fpm_retrieval_quality_mode = FpmRetrievalQualityMode::Linear;
         }
         config
     }
@@ -552,22 +699,67 @@ pub struct BlockTrainMetrics {
     pub slot_load_balance_std: f32,
     pub cross_read_sharpness: f32,
     pub value_mix_weights: Vec<f32>,
+    pub fpm_projected_count: usize,
     pub fpm_feed_count: usize,
     pub fpm_candidate_count: usize,
     pub fpm_consolidated_count: usize,
+    pub fpm_candidate_accept_rate: f32,
     pub fast_write_score_mean: f32,
     pub fast_write_score_max: f32,
     pub fpm_feed_score_mean: f32,
     pub fpm_feed_score_max: f32,
+    pub fpm_marginal_score_mean: f32,
+    pub fpm_candidate_conflict_mean: f32,
+    pub fpm_candidate_novelty_mean: f32,
+    pub fpm_candidate_redundancy_mean: f32,
+    pub fpm_marginal_accept_rate: f32,
     pub fpm_consolidation_accept_rate: f32,
     pub fpm_replay_utility: f32,
     pub fpm_target_rms: f32,
+    pub fpm_conditioning_rms: f32,
+    pub fpm_raw_operator_delta_rms: f32,
     pub fpm_operator_delta_rms: f32,
+    pub memory_rms: f32,
+    pub fpm_gated_rms: f32,
+    pub fpm_memory_component_rms: f32,
+    pub fpm_gated_to_retrieved_ratio: f32,
+    pub fpm_component_to_memory_ratio: f32,
+    pub fpm_operator_target_cosine: f32,
+    pub fpm_operator_norm_mse: f32,
+    pub fpm_useful_high_mse: f32,
+    pub pre_deq_input_rms: f32,
+    pub pre_deq_input_cosine: f32,
+    pub pre_deq_input_shift_rms: f32,
+    pub pre_deq_alpha_entity: f32,
+    pub pre_deq_entity_entropy: f32,
+    pub pre_deq_entity_utilization_std: f32,
+    pub pre_deq_entity_collapse_ratio: f32,
+    pub pre_deq_entity_top1_confidence: f32,
+    pub pre_deq_entity_readback_cosine: f32,
+    pub pre_deq_entity_delta_rms: f32,
+    pub pre_deq_context_train_loss: f32,
     pub fpm_interference_score: f32,
+    pub fpm_interference_before: f32,
+    pub fpm_interference_after: f32,
+    pub fpm_group_count: usize,
+    pub fpm_group_size_mean: f32,
+    pub fpm_group_value_cosine_mean: f32,
+    pub fpm_group_quality_mean: f32,
+    pub fpm_group_lr_scale_mean: f32,
+    pub fpm_group_lr_mean: f32,
+    pub fpm_group_lr_damp_mean: f32,
+    pub fpm_group_damped_lr_mean: f32,
     // Phase 6A: residual gate diagnostics
     pub fpm_gate_heuristic_m: f32,
     pub fpm_gate_learned_delta: f32,
     pub fpm_gate_multiplier: f32,
+    // Phase 6D: reward diagnostics
+    pub fpm_gate_policy_reward: f32,
+    pub fpm_gate_g_m: f32,
+    pub fpm_gate_g_u: f32,
+    pub fpm_gate_lambda: f32,
+    // Phase 6E: conditional advantage baseline
+    pub fpm_gate_cond_baseline: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -673,13 +865,22 @@ impl LowRankLinear {
 
     pub fn forward_vec(&self, input: &[f32]) -> Vec<f32> {
         assert_eq!(input.len(), self.in_dim);
+        let mut out = self.forward_vec_no_bias(input);
+        for (out_o, bias_o) in out.iter_mut().zip(self.bias.iter()) {
+            *out_o += bias_o;
+        }
+        out
+    }
+
+    pub fn forward_vec_no_bias(&self, input: &[f32]) -> Vec<f32> {
+        assert_eq!(input.len(), self.in_dim);
         let mut hidden = vec![0.0; self.rank];
         for (i, &x) in input.iter().enumerate() {
             for (r, hidden_r) in hidden.iter_mut().enumerate().take(self.rank) {
                 *hidden_r += x * self.w_up[i * self.rank + r];
             }
         }
-        let mut out = self.bias.clone();
+        let mut out = vec![0.0; self.out_dim];
         for (r, &hidden_r) in hidden.iter().enumerate().take(self.rank) {
             for (o, out_o) in out.iter_mut().enumerate().take(self.out_dim) {
                 *out_o += hidden_r * self.w_down[r * self.out_dim + o];
@@ -1675,6 +1876,14 @@ pub struct SlowFpmMemory {
     max_prototypes: usize,
     d_model: usize,
     rank: usize,
+    last_group_count: usize,
+    last_group_size_mean: f32,
+    last_group_value_cosine_mean: f32,
+    last_group_quality_mean: f32,
+    last_group_lr_scale_mean: f32,
+    last_group_lr_mean: f32,
+    last_group_lr_damp_mean: f32,
+    last_group_damped_lr_mean: f32,
 }
 
 impl SlowFpmMemory {
@@ -1701,6 +1910,14 @@ impl SlowFpmMemory {
             max_prototypes,
             d_model,
             rank,
+            last_group_count: 0,
+            last_group_size_mean: 0.0,
+            last_group_value_cosine_mean: 0.0,
+            last_group_quality_mean: 0.0,
+            last_group_lr_scale_mean: 0.0,
+            last_group_lr_mean: 0.0,
+            last_group_lr_damp_mean: 0.0,
+            last_group_damped_lr_mean: 0.0,
         }
     }
 
@@ -1711,6 +1928,7 @@ impl SlowFpmMemory {
         top_k: usize,
         min_cosine: f32,
         mode: FpmMode,
+        quality_mode: FpmRetrievalQualityMode,
     ) -> (Tensor3, RetrievalStats) {
         if self.proto_keys.is_empty() {
             return (
@@ -1731,6 +1949,10 @@ impl SlowFpmMemory {
                 let mut out = Tensor3::zeros(query.b, query.k, query.d);
                 let mut sim_sum = 0.0;
                 let mut sim_n = 0usize;
+                let mut cond_rms_sum = 0.0;
+                let mut raw_delta_rms_sum = 0.0;
+                let mut post_delta_rms_sum = 0.0;
+                let mut rms_n = 0usize;
                 for bi in 0..query.b {
                     for ti in 0..query.k {
                         let q = query.row(bi, ti);
@@ -1749,14 +1971,22 @@ impl SlowFpmMemory {
                         }
                         let mut mixed = vec![0.0; self.d_model];
                         let cond_rms = rms(&cond);
+                        cond_rms_sum += cond_rms;
                         for (((idx, sim), w), slot) in matches.iter().zip(weights.iter()).zip(0..) {
                             let weight = w / weight_sum.max(1.0e-6);
                             let quality = self.prototype_quality(*idx);
                             let mut op_delta = self.operators[*idx].apply_vec(&cond);
+                            raw_delta_rms_sum += rms(&op_delta);
                             let max_delta_rms = cond_rms * (0.35 + 0.65 * quality);
                             renorm_vec_rms(&mut op_delta, max_delta_rms.max(1.0e-4));
+                            post_delta_rms_sum += rms(&op_delta);
+                            rms_n += 1;
+                            let contribution_quality = match quality_mode {
+                                FpmRetrievalQualityMode::Linear => quality,
+                                FpmRetrievalQualityMode::Sqrt => quality.sqrt(),
+                            };
                             for di in 0..self.d_model {
-                                mixed[di] += weight * quality * op_delta[di];
+                                mixed[di] += weight * contribution_quality * op_delta[di];
                             }
                             let _ = slot;
                             sim_sum += *sim;
@@ -1769,6 +1999,9 @@ impl SlowFpmMemory {
                     out,
                     RetrievalStats {
                         mean_similarity: sim_sum / sim_n.max(1) as f32,
+                        mean_conditioning_rms: cond_rms_sum / sim_n.max(1) as f32,
+                        mean_raw_delta_rms: raw_delta_rms_sum / rms_n.max(1) as f32,
+                        mean_post_delta_rms: post_delta_rms_sum / rms_n.max(1) as f32,
                     },
                 )
             }
@@ -1791,6 +2024,8 @@ impl SlowFpmMemory {
             0.0,
             FpmMode::OperatorLowRank,
             0.01,
+            false,
+            false,
         );
     }
 
@@ -1802,30 +2037,40 @@ impl SlowFpmMemory {
         min_stability: f32,
         mode: FpmMode,
         lr: f32,
+        use_batch_weighting: bool,
+        use_batch_damping: bool,
     ) -> usize {
         let mut count = 0;
+        let mut grouped_contexts: Vec<Vec<Vec<f32>>> = vec![Vec::new(); self.max_prototypes];
+        let mut grouped_values: Vec<Vec<Vec<f32>>> = vec![Vec::new(); self.max_prototypes];
+        let mut grouped_lrs: Vec<f32> = vec![0.0; self.max_prototypes];
+        let mut grouped_counts: Vec<usize> = vec![0; self.max_prototypes];
+        let mut grouped_quality_sums: Vec<f32> = vec![0.0; self.max_prototypes];
         for (key, value, context, meta) in
             fast.useful_entries(min_usage, min_utility, min_stability)
         {
-            count += 1;
             let quality = fpm_entry_quality(meta);
             let effective_lr = (lr * (0.5 + quality)).max(1.0e-4);
             if self.proto_keys.len() < self.max_prototypes {
                 self.proto_keys.push(key.clone());
                 self.proto_values.push(value.clone());
-                let mut op = LowRankOperator::new(
+                let op = LowRankOperator::new(
                     self.d_model,
                     self.rank,
                     self.proto_keys.len() as f32 * 0.1,
                 );
-                if matches!(mode, FpmMode::OperatorLowRank) {
-                    op.train_pairs(&[context.clone()], &[value.clone()], effective_lr);
-                }
                 self.operators.push(op);
                 self.usage
                     .push(meta.usage_count.max(1.0) * quality.max(0.5));
                 self.stability.push(meta.stability);
                 self.utility.push(meta.loss_improvement);
+                let idx = self.proto_keys.len() - 1;
+                grouped_contexts[idx].push(context.clone());
+                grouped_values[idx].push(value.clone());
+                grouped_lrs[idx] += effective_lr;
+                grouped_counts[idx] += 1;
+                grouped_quality_sums[idx] += quality;
+                count += 1;
                 continue;
             }
             if let Some((idx, _)) = best_cosine(key, &self.proto_keys) {
@@ -1848,15 +2093,78 @@ impl SlowFpmMemory {
                 }
                 self.proto_keys[idx] = normalized(std::mem::take(&mut self.proto_keys[idx]));
                 self.stability[idx] =
-                    0.5 * self.stability[idx] + 0.5 * cosine(value, &old_value).abs();
+                    0.5 * self.stability[idx] + 0.5 * cosine(value, &old_value).max(0.0);
                 if matches!(mode, FpmMode::OperatorLowRank) {
-                    self.operators[idx].train_pairs(
-                        &[context.clone()],
-                        &[value.clone()],
-                        effective_lr,
-                    );
+                    grouped_contexts[idx].push(context.clone());
+                    grouped_values[idx].push(value.clone());
+                    grouped_lrs[idx] += effective_lr;
+                    grouped_counts[idx] += 1;
+                    grouped_quality_sums[idx] += quality;
                 }
+                count += 1;
             }
+        }
+        self.last_group_count = 0;
+        self.last_group_size_mean = 0.0;
+        self.last_group_value_cosine_mean = 0.0;
+        self.last_group_quality_mean = 0.0;
+        self.last_group_lr_scale_mean = 0.0;
+        self.last_group_lr_mean = 0.0;
+        self.last_group_lr_damp_mean = 0.0;
+        self.last_group_damped_lr_mean = 0.0;
+        if matches!(mode, FpmMode::OperatorLowRank) {
+            let mut group_size_sum = 0.0;
+            let mut group_value_cos_sum = 0.0;
+            let mut group_quality_sum = 0.0;
+            let mut group_lr_scale_sum = 0.0;
+            let mut group_lr_sum = 0.0;
+            let mut group_lr_damp_sum = 0.0;
+            let mut group_damped_lr_sum = 0.0;
+            for idx in 0..self.operators.len() {
+                if grouped_counts[idx] == 0 {
+                    continue;
+                }
+                let batch_lr = grouped_lrs[idx] / grouped_counts[idx] as f32;
+                let group_quality = grouped_quality_sums[idx] / grouped_counts[idx] as f32;
+                let value_cosine = mean_pairwise_cosine(&grouped_values[idx]);
+                let stability_signal = ((value_cosine + 1.0) * 0.5).clamp(0.0, 1.0);
+                let size_signal =
+                    (grouped_counts[idx] as f32 / (grouped_counts[idx] as f32 + 8.0))
+                        .clamp(0.0, 1.0);
+                let lr_scale_probe =
+                    (0.50 + 0.75 * group_quality + 0.35 * stability_signal + 0.25 * size_signal)
+                        .clamp(0.25, 1.75);
+                let redundancy_signal = ((value_cosine - 0.65) / 0.35).clamp(0.0, 1.0);
+                let damp_probe = (1.0 - 0.35 * redundancy_signal).clamp(0.50, 1.0);
+                self.last_group_count += 1;
+                group_size_sum += grouped_counts[idx] as f32;
+                group_value_cos_sum += value_cosine;
+                group_quality_sum += group_quality;
+                group_lr_scale_sum += lr_scale_probe;
+                group_lr_sum += batch_lr * lr_scale_probe;
+                group_lr_damp_sum += damp_probe;
+                group_damped_lr_sum += batch_lr * damp_probe;
+                let train_lr = if use_batch_damping {
+                    batch_lr * damp_probe
+                } else if use_batch_weighting {
+                    batch_lr * lr_scale_probe.clamp(0.75, 1.50)
+                } else {
+                    batch_lr
+                };
+                self.operators[idx].train_pairs(
+                    &grouped_contexts[idx],
+                    &grouped_values[idx],
+                    train_lr,
+                );
+            }
+            let n = self.last_group_count.max(1) as f32;
+            self.last_group_size_mean = group_size_sum / n;
+            self.last_group_value_cosine_mean = group_value_cos_sum / n;
+            self.last_group_quality_mean = group_quality_sum / n;
+            self.last_group_lr_scale_mean = group_lr_scale_sum / n;
+            self.last_group_lr_mean = group_lr_sum / n;
+            self.last_group_lr_damp_mean = group_lr_damp_sum / n;
+            self.last_group_damped_lr_mean = group_damped_lr_sum / n;
         }
         count
     }
@@ -1867,6 +2175,38 @@ impl SlowFpmMemory {
 
     pub fn stability_mean(&self) -> f32 {
         mean_by(&self.stability, |x| *x)
+    }
+
+    pub fn last_group_count(&self) -> usize {
+        self.last_group_count
+    }
+
+    pub fn last_group_size_mean(&self) -> f32 {
+        self.last_group_size_mean
+    }
+
+    pub fn last_group_value_cosine_mean(&self) -> f32 {
+        self.last_group_value_cosine_mean
+    }
+
+    pub fn last_group_quality_mean(&self) -> f32 {
+        self.last_group_quality_mean
+    }
+
+    pub fn last_group_lr_scale_mean(&self) -> f32 {
+        self.last_group_lr_scale_mean
+    }
+
+    pub fn last_group_lr_mean(&self) -> f32 {
+        self.last_group_lr_mean
+    }
+
+    pub fn last_group_lr_damp_mean(&self) -> f32 {
+        self.last_group_lr_damp_mean
+    }
+
+    pub fn last_group_damped_lr_mean(&self) -> f32 {
+        self.last_group_damped_lr_mean
     }
 }
 
@@ -1879,6 +2219,9 @@ pub struct MemoryFusion {
     fpm_bias: f32,
     pub last_fast_gate_mean: f32,
     pub last_fpm_gate_mean: f32,
+    pub last_memory_rms: f32,
+    pub last_fpm_gated_rms: f32,
+    pub last_fpm_memory_component_rms: f32,
 }
 
 impl MemoryFusion {
@@ -1891,6 +2234,9 @@ impl MemoryFusion {
             fpm_bias: 0.0,
             last_fast_gate_mean: 0.0,
             last_fpm_gate_mean: 0.0,
+            last_memory_rms: 0.0,
+            last_fpm_gated_rms: 0.0,
+            last_fpm_memory_component_rms: 0.0,
         }
     }
 
@@ -1918,7 +2264,11 @@ impl MemoryFusion {
         let mut out = Tensor3::zeros(x.b, x.k, x.d);
         let mut fast_sum = 0.0;
         let mut fpm_sum = 0.0;
+        let mut memory_ss = 0.0;
+        let mut fpm_gated_ss = 0.0;
+        let mut fpm_component_ss = 0.0;
         let mut n: f32 = 0.0;
+        let zeros = vec![0.0; x.d];
         for bi in 0..x.b {
             let h = h_prev.row(bi);
             for ti in 0..x.k {
@@ -1938,12 +2288,26 @@ impl MemoryFusion {
                     fpm_sum += gs;
                     n += 1.0;
                 }
+                for value in &gated_fpm {
+                    fpm_gated_ss += value * value;
+                }
+                let fpm_component =
+                    self.out_proj.forward_vec_no_bias(&concat2(&zeros, &gated_fpm));
+                for value in &fpm_component {
+                    fpm_component_ss += value * value;
+                }
                 let fused = self.out_proj.forward_vec(&concat2(&gated_fast, &gated_fpm));
+                for value in &fused {
+                    memory_ss += value * value;
+                }
                 out.write_row(bi, ti, &fused);
             }
         }
         self.last_fast_gate_mean = fast_sum / n.max(1.0);
         self.last_fpm_gate_mean = fpm_sum / n.max(1.0);
+        self.last_memory_rms = (memory_ss / n.max(1.0)).sqrt();
+        self.last_fpm_gated_rms = (fpm_gated_ss / n.max(1.0)).sqrt();
+        self.last_fpm_memory_component_rms = (fpm_component_ss / n.max(1.0)).sqrt();
         out
     }
 
@@ -2869,6 +3233,18 @@ pub struct BlockDeqModel {
     pub fpm_gate_w_stage: f32,
     pub fpm_gate_w_op_rms: f32,
     pub fpm_gate_w_gate_curr: f32,
+    // Phase 6D-bis: separate EMA for RelativeToBaseline reward mode
+    // (must NOT reuse fpm_gate_bias, which is a learned parameter)
+    pub fpm_gate_reward_ema: f32,
+    // Phase 6E: conditional advantage EMAs
+    pub fpm_gate_ema_pos_fast: f32,
+    pub fpm_gate_ema_neg_fast: f32,
+    pub fpm_gate_ema_high_sim: f32,
+    pub fpm_gate_ema_low_sim: f32,
+    pub fpm_gate_ema_early: f32,
+    pub fpm_gate_ema_mid: f32,
+    pub fpm_gate_ema_late: f32,
+    pub pre_deq_alpha_entity: f32,
 }
 
 impl BlockDeqModel {
@@ -2902,6 +3278,15 @@ impl BlockDeqModel {
             fpm_gate_w_stage: 0.0,
             fpm_gate_w_op_rms: 0.0,
             fpm_gate_w_gate_curr: 0.0,
+            fpm_gate_reward_ema: 0.0,
+            fpm_gate_ema_pos_fast: 0.0,
+            fpm_gate_ema_neg_fast: 0.0,
+            fpm_gate_ema_high_sim: 0.0,
+            fpm_gate_ema_low_sim: 0.0,
+            fpm_gate_ema_early: 0.0,
+            fpm_gate_ema_mid: 0.0,
+            fpm_gate_ema_late: 0.0,
+            pre_deq_alpha_entity: 0.0,
         }
     }
 
@@ -2933,6 +3318,8 @@ impl BlockDeqModel {
             DeqFieldMode::Block,
             FpmMode::PrototypeKv,
             FpmConditioningMode::TokenState,
+            FpmRetrievalQualityMode::Linear,
+            PreDeqInputContextMode::Raw,
             use_memory,
             false,
             write_memory,
@@ -2960,6 +3347,8 @@ impl BlockDeqModel {
             DeqFieldMode::Block,
             FpmMode::PrototypeKv,
             FpmConditioningMode::TokenState,
+            FpmRetrievalQualityMode::Linear,
+            PreDeqInputContextMode::Raw,
             use_fast_memory,
             use_fpm_memory,
             write_memory,
@@ -2978,6 +3367,8 @@ impl BlockDeqModel {
         field_mode: DeqFieldMode,
         fpm_mode: FpmMode,
         fpm_conditioning_mode: FpmConditioningMode,
+        fpm_retrieval_quality_mode: FpmRetrievalQualityMode,
+        pre_deq_input_context_mode: PreDeqInputContextMode,
         use_fast_memory: bool,
         use_fpm_memory: bool,
         write_memory: bool,
@@ -2986,7 +3377,23 @@ impl BlockDeqModel {
         step: usize,
     ) -> ModelBlockOutput {
         assert_eq!(h_prev.b, batch);
-        let x = self.embed.forward(tokens, batch, block_len);
+        let x_raw = self.embed.forward(tokens, batch, block_len);
+        let x = build_pre_deq_input_context(
+            &x_raw,
+            pre_deq_input_context_mode,
+            self.pre_deq_alpha_entity,
+        );
+        let (pre_deq_input_rms, pre_deq_input_cosine, pre_deq_input_shift_rms) =
+            tensor3_pair_diagnostics(&x, &x_raw);
+        let pre_deq_entity_diagnostics = if matches!(
+            pre_deq_input_context_mode,
+            PreDeqInputContextMode::ResidualEntity
+                | PreDeqInputContextMode::ResidualCompetitiveEntity
+        ) {
+            pre_deq_entity_diagnostics(&x_raw, pre_deq_input_context_mode)
+        } else {
+            PreDeqEntityDiagnostics::default()
+        };
         let retrieval_control =
             retrieval_control_for_path(field_mode, retrieval_top_k, retrieval_min_cosine);
         let zero_summary = Tensor2::zeros(batch, x.d);
@@ -3028,6 +3435,7 @@ impl BlockDeqModel {
                 retrieval_control.top_k,
                 retrieval_control.min_cosine,
                 fpm_mode,
+                fpm_retrieval_quality_mode,
             )
         } else {
             (
@@ -3152,6 +3560,16 @@ impl BlockDeqModel {
             fpm_gate_mean: self.fusion.last_fpm_gate_mean,
             fast_retrieval_similarity: fast_retrieval.mean_similarity,
             fpm_retrieval_similarity: fpm_retrieval.mean_similarity,
+            fpm_conditioning_rms: fpm_retrieval.mean_conditioning_rms,
+            fpm_raw_delta_rms: fpm_retrieval.mean_raw_delta_rms,
+            fpm_post_delta_rms: fpm_retrieval.mean_post_delta_rms,
+            memory_rms: self.fusion.last_memory_rms,
+            fpm_gated_rms: self.fusion.last_fpm_gated_rms,
+            fpm_memory_component_rms: self.fusion.last_fpm_memory_component_rms,
+            pre_deq_input_rms,
+            pre_deq_input_cosine,
+            pre_deq_input_shift_rms,
+            pre_deq_entity_diagnostics,
             projection_diagnostics: projected.diagnostics,
             routing_diagnostics,
         }
@@ -3185,6 +3603,114 @@ impl BlockDeqModel {
             .apply_dual_utility_feedback(fast_utility, fpm_utility, lr);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pre_deq_context_eval_loss(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        targets: &[u32],
+        field_mode: DeqFieldMode,
+        fpm_mode: FpmMode,
+        fpm_conditioning_mode: FpmConditioningMode,
+        fpm_retrieval_quality_mode: FpmRetrievalQualityMode,
+        retrieval_top_k: usize,
+        retrieval_min_cosine: f32,
+        step: usize,
+        mode: PreDeqInputContextMode,
+    ) -> f32 {
+        let out = self.forward_block_with_options_at_step(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            field_mode,
+            fpm_mode,
+            fpm_conditioning_mode,
+            fpm_retrieval_quality_mode,
+            mode,
+            false,
+            false,
+            false,
+            retrieval_top_k,
+            retrieval_min_cosine,
+            step,
+        );
+        block_cross_entropy_loss(&out.logits, targets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn train_pre_deq_context_fd(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        targets: &[u32],
+        field_mode: DeqFieldMode,
+        fpm_mode: FpmMode,
+        fpm_conditioning_mode: FpmConditioningMode,
+        fpm_retrieval_quality_mode: FpmRetrievalQualityMode,
+        retrieval_top_k: usize,
+        retrieval_min_cosine: f32,
+        step: usize,
+        mode: PreDeqInputContextMode,
+        lr: f32,
+    ) -> f32 {
+        let eps = 1.0e-3;
+        let base_entity = self.pre_deq_alpha_entity;
+        self.pre_deq_alpha_entity = (base_entity + eps).clamp(-0.50, 0.50);
+        let loss_plus = self.pre_deq_context_eval_loss(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            targets,
+            field_mode,
+            fpm_mode,
+            fpm_conditioning_mode,
+            fpm_retrieval_quality_mode,
+            retrieval_top_k,
+            retrieval_min_cosine,
+            step,
+            mode,
+        );
+        self.pre_deq_alpha_entity = (base_entity - eps).clamp(-0.50, 0.50);
+        let loss_minus = self.pre_deq_context_eval_loss(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            targets,
+            field_mode,
+            fpm_mode,
+            fpm_conditioning_mode,
+            fpm_retrieval_quality_mode,
+            retrieval_top_k,
+            retrieval_min_cosine,
+            step,
+            mode,
+        );
+        let grad = ((loss_plus - loss_minus) / (2.0 * eps)).clamp(-1.0, 1.0);
+        self.pre_deq_alpha_entity = (base_entity - lr * grad).clamp(-0.50, 0.50);
+        self.pre_deq_context_eval_loss(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            targets,
+            field_mode,
+            fpm_mode,
+            fpm_conditioning_mode,
+            fpm_retrieval_quality_mode,
+            retrieval_top_k,
+            retrieval_min_cosine,
+            step,
+            mode,
+        )
+    }
+
     pub fn train_block_step(
         &mut self,
         tokens: &[u32],
@@ -3210,6 +3736,8 @@ impl BlockDeqModel {
                 train.field_mode,
                 train.fpm_mode,
                 train.fpm_conditioning_mode,
+                train.fpm_retrieval_quality_mode,
+                train.pre_deq_input_context_mode,
                 false,
                 false,
                 false,
@@ -3232,6 +3760,8 @@ impl BlockDeqModel {
                 train.field_mode,
                 train.fpm_mode,
                 train.fpm_conditioning_mode,
+                train.fpm_retrieval_quality_mode,
+                train.pre_deq_input_context_mode,
                 train.use_memory,
                 false,
                 false,
@@ -3254,6 +3784,8 @@ impl BlockDeqModel {
             train.field_mode,
             train.fpm_mode,
             train.fpm_conditioning_mode,
+            train.fpm_retrieval_quality_mode,
+            train.pre_deq_input_context_mode,
             train.use_memory,
             train.use_fpm_memory,
             false,
@@ -3262,6 +3794,31 @@ impl BlockDeqModel {
             step,
         );
         let loss_pre = block_cross_entropy_loss(&out.logits, &targets);
+        let pre_deq_context_train_loss = if train.train_pre_deq_context
+            && matches!(
+                train.pre_deq_input_context_mode,
+                PreDeqInputContextMode::ResidualEntity
+                    | PreDeqInputContextMode::ResidualCompetitiveEntity
+            ) {
+            self.train_pre_deq_context_fd(
+                tokens,
+                batch,
+                block_len,
+                h_prev,
+                &targets,
+                train.field_mode,
+                train.fpm_mode,
+                train.fpm_conditioning_mode,
+                train.fpm_retrieval_quality_mode,
+                train.memory_retrieval_top_k,
+                train.memory_retrieval_min_cosine,
+                step,
+                train.pre_deq_input_context_mode,
+                train.pre_deq_context_lr,
+            )
+        } else {
+            loss_pre
+        };
         let memory_utility = loss_without_memory
             .map(|loss| loss - loss_pre)
             .unwrap_or(0.0);
@@ -3279,14 +3836,28 @@ impl BlockDeqModel {
             &out.memory_value_summary,
             train.value_mode,
         );
+        let fpm_conditioning =
+            build_fpm_conditioning(&out.x, h_prev, &out.query, train.fpm_conditioning_mode);
         let fpm_target_values = build_fpm_feed_values(
             &out.x,
             h_prev,
             &out.h_curr,
             &out.memory_value_summary,
+            &fpm_conditioning,
             &projected_for_memory.values,
             train.fpm_target_mode,
         );
+        let fpm_target_values = if matches!(train.fpm_target_mode, FpmTargetMode::UtilityAlignedDelta) {
+            utility_align_fpm_targets(
+                &fpm_target_values,
+                &out.memory,
+                fpm_utility,
+                batch,
+                block_len,
+            )
+        } else {
+            fpm_target_values
+        };
         let fpm_target = tensor3_from_rows(batch, block_len, out.x.d, &fpm_target_values);
         let fused_target = blend_tensor3(&target_delta, &fpm_target, 0.5);
         let state_update_loss = if train.train_state_update {
@@ -3328,6 +3899,9 @@ impl BlockDeqModel {
         };
         let fast_retrieval_loss = tensor_mse(&out.r_fast, &target_delta);
         let fpm_retrieval_loss = tensor_mse(&out.r_fpm, &fpm_target);
+        let fpm_operator_target_cosine = tensor3_mean_row_cosine(&out.r_fpm, &fpm_target);
+        let fpm_operator_norm_mse =
+            fpm_retrieval_loss / (tensor3_rms(&fpm_target).powi(2) + 1.0e-6);
         let (fast_gate_cap, base_fpm_gate_cap, _) =
             memory_path_controls(train.field_mode, block_len, self.slot_count);
 
@@ -3353,18 +3927,36 @@ impl BlockDeqModel {
         //   - w_fast_loss_proxy removed (redundant with w_fast_loss).
         //   - 5 features remain: sim, fast_loss, stage, op_rms, gate_curr.
         let fpm_op_rms = tensor3_rms(&out.r_fpm);
+        let fpm_target_rms = tensor3_rms(&fpm_target);
+        let gate_stage_progress =
+            (step as f32 / train.fpm_cond_total_steps.max(1) as f32).clamp(0.0, 1.0);
+        let gate_heuristic_target = (base_fpm_gate_cap * heuristic_m).clamp(0.0, 1.0);
+        let gate_sim_feature =
+            (out.fpm_retrieval_similarity - train.fpm_sim_high).clamp(-1.0, 1.0);
+        let gate_loss_feature = ((fast_retrieval_loss - fpm_retrieval_loss)
+            / (fast_retrieval_loss + fpm_retrieval_loss + 1.0e-6))
+            .clamp(-1.0, 1.0);
+        let gate_stage_feature = (2.0 * gate_stage_progress - 1.0).clamp(-1.0, 1.0);
+        let gate_op_rms_feature =
+            ((fpm_op_rms - fpm_target_rms) / (fpm_target_rms + 1.0e-6)).clamp(-1.0, 1.0);
+        let gate_curr_feature = (out.fpm_gate_mean - gate_heuristic_target).clamp(-1.0, 1.0);
+        let use_conditional_bias =
+            !matches!(
+                train.fpm_gate_reward_mode,
+                FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced
+            );
+        let gate_bias_term = if use_conditional_bias {
+            self.fpm_gate_bias
+        } else {
+            0.0
+        };
         let (learned_delta, tanh_d) = if train.fpm_trainable_gate {
-            let x1 = out.fpm_retrieval_similarity.clamp(0.0, 1.0);
-            let x3 = fast_retrieval_loss.clamp(0.0, 1.0);
-            let x4 = (step as f32 / train.fpm_cond_total_steps.max(1) as f32).clamp(0.0, 1.0);
-            let x5 = fpm_op_rms.clamp(0.0, 1.0);
-            let x7 = out.fpm_gate_mean.clamp(0.0, 1.0);
-            let u = self.fpm_gate_bias
-                + self.fpm_gate_w_sim * x1
-                + self.fpm_gate_w_fast_loss * x3
-                + self.fpm_gate_w_stage * x4
-                + self.fpm_gate_w_op_rms * x5
-                + self.fpm_gate_w_gate_curr * x7;
+            let u = gate_bias_term
+                + self.fpm_gate_w_sim * gate_sim_feature
+                + self.fpm_gate_w_fast_loss * gate_loss_feature
+                + self.fpm_gate_w_stage * gate_stage_feature
+                + self.fpm_gate_w_op_rms * gate_op_rms_feature
+                + self.fpm_gate_w_gate_curr * gate_curr_feature;
             let d = u.tanh();
             (0.25 * d, d)
         } else {
@@ -3385,37 +3977,152 @@ impl BlockDeqModel {
             fpm_gate_cap,
         );
 
-        // --- Phase 6C: analytical gradient update for residual gate weights ---
-        // Uses policy_reward = fpm_replay_utility - fast_retrieval_loss as signal.
+        // --- Phase 6D: analytical gradient update for residual gate weights ---
+        // Policy reward is computed according to fpm_gate_reward_mode:
+        //   UtilityOnly:        reward = fpm_utility
+        //   Normalized:         reward = fpm_utility / (fast_retrieval_loss + fpm_retrieval_loss + 1e-6)
+        //   RelativeToBaseline: reward = fpm_utility - running_mean_fpm_utility
+        //   Original:           reward = fpm_utility - fast_retrieval_loss
         // g_m = -base * d_fpm * policy_reward  (negative sign: when reward > 0, gradient pushes
         //   bias up → multiplier up → gate opens. When reward < 0, bias down → gate closes.)
         // L2 decay is adaptive: strong early (protect heuristic), weak late (allow learning).
+        let mut fpm_gate_policy_reward = 0.0_f32;
+        let mut fpm_gate_g_m = 0.0_f32;
+        let mut fpm_gate_g_u = 0.0_f32;
+        let mut fpm_gate_lambda = 0.0_f32;
+        // Phase 6E: conditional advantage baseline (0.0 for non-ConditionalAdvantage modes)
+        let mut fpm_gate_cond_baseline = 0.0_f32;
         if train.fpm_trainable_gate {
             let fpm_err = tensor_mse(&out.r_fpm, &fpm_target);
             let fast_err_scalar = fast_retrieval_loss;
             let sum = fpm_err + fast_err_scalar + 1.0e-6;
-            let d_fpm = (fast_err_scalar / sum).clamp(0.0, 1.0);
-            // Phase 6C: policy reward signal (can be positive or negative)
-            // fpm_utility = loss_without_fpm - loss_pre (same as fpm_replay_utility defined below)
-            let policy_reward = fpm_utility - fast_retrieval_loss;
+            // Hybrid credit confidence:
+            // - relative responsibility keeps a smooth notion of which path is carrying error
+            // - contrast confidence suppresses updates when fast and FPM are nearly tied
+            // This avoids both the old global-opening bias and the newer contrast-only
+            // collapse toward global closing.
+            let d_fpm_relative = (fast_err_scalar / sum).clamp(0.0, 1.0);
+            let d_fpm_contrast = ((fast_err_scalar - fpm_err).abs() / sum).clamp(0.0, 1.0);
+            let d_fpm = 0.5 * d_fpm_relative + 0.5 * d_fpm_contrast;
+            // Phase 6D: policy reward signal (can be positive or negative)
+            fpm_gate_policy_reward = match train.fpm_gate_reward_mode {
+                FpmGateRewardMode::UtilityOnly => fpm_utility,
+                FpmGateRewardMode::Normalized => {
+                    let denom = fast_retrieval_loss + fpm_retrieval_loss + 1.0e-6;
+                    fpm_utility / denom
+                }
+                FpmGateRewardMode::RelativeToBaseline => {
+                    // running mean tracked via fpm_gate_reward_ema (separate from learned bias)
+                    let running_mean = self.fpm_gate_reward_ema;
+                    fpm_utility - running_mean
+                }
+                FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced => {
+                    // Stage progress for conditional bucketing
+                    let stage_progress = gate_stage_progress;
+                    let stage_bucket = if stage_progress < 1.0 / 3.0 {
+                        0
+                    } else if stage_progress < 2.0 / 3.0 {
+                        1
+                    } else {
+                        2
+                    };
+                    let fast_positive = fast_utility > 0.0;
+                    let high_sim = out.fpm_retrieval_similarity >= train.fpm_sim_high;
+                    // Conditional baselines from EMAs
+                    let baseline_fast = if fast_positive {
+                        self.fpm_gate_ema_pos_fast
+                    } else {
+                        self.fpm_gate_ema_neg_fast
+                    };
+                    let baseline_sim = if high_sim {
+                        self.fpm_gate_ema_high_sim
+                    } else {
+                        self.fpm_gate_ema_low_sim
+                    };
+                    let baseline_stage = match stage_bucket {
+                        0 => self.fpm_gate_ema_early,
+                        1 => self.fpm_gate_ema_mid,
+                        _ => self.fpm_gate_ema_late,
+                    };
+                    fpm_gate_cond_baseline =
+                        0.40 * baseline_fast + 0.35 * baseline_sim + 0.25 * baseline_stage;
+                    let advantage = fpm_utility - fpm_gate_cond_baseline;
+                    if matches!(train.fpm_gate_reward_mode, FpmGateRewardMode::ConditionalBalanced)
+                    {
+                        if fpm_utility < 0.0 {
+                            2.0 * advantage.min(fpm_utility)
+                        } else {
+                            advantage
+                        }
+                    } else {
+                        advantage
+                    }
+                }
+                FpmGateRewardMode::Original => fpm_utility - fast_retrieval_loss,
+            };
+            // Update EMA for RelativeToBaseline mode (decay 0.99)
+            self.fpm_gate_reward_ema = 0.99 * self.fpm_gate_reward_ema + 0.01 * fpm_utility;
+            // Phase 6E: update conditional advantage EMAs
+            {
+                let ema_alpha = 0.01;
+                let stage_progress = gate_stage_progress;
+                let stage_bucket = if stage_progress < 1.0 / 3.0 {
+                    0
+                } else if stage_progress < 2.0 / 3.0 {
+                    1
+                } else {
+                    2
+                };
+                let fast_positive = fast_utility > 0.0;
+                let high_sim = out.fpm_retrieval_similarity >= train.fpm_sim_high;
+                if fast_positive {
+                    self.fpm_gate_ema_pos_fast =
+                        (1.0 - ema_alpha) * self.fpm_gate_ema_pos_fast + ema_alpha * fpm_utility;
+                } else {
+                    self.fpm_gate_ema_neg_fast =
+                        (1.0 - ema_alpha) * self.fpm_gate_ema_neg_fast + ema_alpha * fpm_utility;
+                }
+                if high_sim {
+                    self.fpm_gate_ema_high_sim =
+                        (1.0 - ema_alpha) * self.fpm_gate_ema_high_sim + ema_alpha * fpm_utility;
+                } else {
+                    self.fpm_gate_ema_low_sim =
+                        (1.0 - ema_alpha) * self.fpm_gate_ema_low_sim + ema_alpha * fpm_utility;
+                }
+                match stage_bucket {
+                    0 => {
+                        self.fpm_gate_ema_early =
+                            (1.0 - ema_alpha) * self.fpm_gate_ema_early + ema_alpha * fpm_utility;
+                    }
+                    1 => {
+                        self.fpm_gate_ema_mid =
+                            (1.0 - ema_alpha) * self.fpm_gate_ema_mid + ema_alpha * fpm_utility;
+                    }
+                    _ => {
+                        self.fpm_gate_ema_late =
+                            (1.0 - ema_alpha) * self.fpm_gate_ema_late + ema_alpha * fpm_utility;
+                    }
+                }
+            }
             // g_m negative when reward > 0 → bias -= lr*(negative) → bias increases → multiplier up
-            let g_m = -base_fpm_gate_cap * d_fpm * policy_reward;
+            fpm_gate_g_m = -base_fpm_gate_cap * d_fpm * fpm_gate_policy_reward * train.fpm_gate_gain;
             // chain through multiplier = heuristic_m * (1 + 0.25 * tanh(u))
-            let g_u = g_m * heuristic_m * 0.25 * (1.0 - tanh_d * tanh_d);
+            fpm_gate_g_u = fpm_gate_g_m * heuristic_m * 0.25 * (1.0 - tanh_d * tanh_d);
             let lr = train.fpm_gate_lr;
             // Phase 6C: adaptive L2 decay — strong early (protect heuristic), weak late (allow learning)
-            let lambda = 1.0e-3_f32 * (1.0 - step as f32 / train.fpm_cond_total_steps.max(1) as f32).max(0.01);
-            let x1 = out.fpm_retrieval_similarity.clamp(0.0, 1.0);
-            let x3 = fast_retrieval_loss.clamp(0.0, 1.0);
-            let x4 = (step as f32 / train.fpm_cond_total_steps.max(1) as f32).clamp(0.0, 1.0);
-            let x5 = fpm_op_rms.clamp(0.0, 1.0);
-            let x7 = out.fpm_gate_mean.clamp(0.0, 1.0);
-            self.fpm_gate_bias             -= lr * (g_u + lambda * self.fpm_gate_bias);
-            self.fpm_gate_w_sim            -= lr * (g_u * x1 + lambda * self.fpm_gate_w_sim);
-            self.fpm_gate_w_fast_loss      -= lr * (g_u * x3 + lambda * self.fpm_gate_w_fast_loss);
-            self.fpm_gate_w_stage          -= lr * (g_u * x4 + lambda * self.fpm_gate_w_stage);
-            self.fpm_gate_w_op_rms         -= lr * (g_u * x5 + lambda * self.fpm_gate_w_op_rms);
-            self.fpm_gate_w_gate_curr      -= lr * (g_u * x7 + lambda * self.fpm_gate_w_gate_curr);
+            fpm_gate_lambda = 1.0e-3_f32 * (1.0 - step as f32 / train.fpm_cond_total_steps.max(1) as f32).max(0.01);
+            if use_conditional_bias {
+                self.fpm_gate_bias -=
+                    lr * (fpm_gate_g_u + fpm_gate_lambda * self.fpm_gate_bias);
+            } else {
+                let decay = (1.0 - 10.0 * lr).clamp(0.0, 1.0);
+                self.fpm_gate_bias *= decay;
+            }
+            self.fpm_gate_w_sim            -= lr * (fpm_gate_g_u * gate_sim_feature + fpm_gate_lambda * self.fpm_gate_w_sim);
+            self.fpm_gate_w_fast_loss      -= lr * (fpm_gate_g_u * gate_loss_feature + fpm_gate_lambda * self.fpm_gate_w_fast_loss);
+            self.fpm_gate_w_stage          -= lr * (fpm_gate_g_u * gate_stage_feature + fpm_gate_lambda * self.fpm_gate_w_stage);
+            self.fpm_gate_w_op_rms         -= lr * (fpm_gate_g_u * gate_op_rms_feature + fpm_gate_lambda * self.fpm_gate_w_op_rms);
+            self.fpm_gate_w_gate_curr      -= lr * (fpm_gate_g_u * gate_curr_feature + fpm_gate_lambda * self.fpm_gate_w_gate_curr);
         }
         let memory_write_score = compute_memory_write_score(
             memory_utility,
@@ -3464,13 +4171,21 @@ impl BlockDeqModel {
                 step,
             );
         }
+        let mut fpm_projected_count = 0usize;
         let mut feed_scores = Vec::new();
+        let mut marginal_scores = Vec::new();
+        let mut marginal_conflicts = Vec::new();
+        let mut marginal_novelties = Vec::new();
+        let mut marginal_redundancies = Vec::new();
+        let mut fpm_marginal_accept_count = 0usize;
         let mut fpm_candidate_count = 0;
         self.fpm_feed.last_projected_writes = 0;
         self.fpm_feed.last_projected_merges = 0;
 
+        let fpm_interference_before = compute_fpm_interference(&self.fpm.proto_keys);
         if train.use_fpm_memory || train.consolidate_fpm {
             let total_candidates = projected_for_memory.keys.len();
+            fpm_projected_count = total_candidates;
             self.fpm_feed.last_projected_writes = total_candidates;
             for i in 0..total_candidates {
                 let k = &projected_for_memory.keys[i];
@@ -3486,8 +4201,32 @@ impl BlockDeqModel {
                     &self.fpm_feed.values,
                     fpm_utility,
                 );
+                let marginal = compute_fpm_marginal_admission(
+                    feed_score,
+                    k,
+                    v,
+                    &self.fpm_feed.keys,
+                    &self.fpm_feed.values,
+                    &self.fpm.proto_keys,
+                    &self.fpm.proto_values,
+                    train.fpm_marginal_conflict_penalty,
+                    train.fpm_marginal_redundancy_penalty,
+                    train.fpm_marginal_novelty_bonus,
+                );
+                let admission_score = if train.fpm_marginal_admission {
+                    marginal.score
+                } else {
+                    feed_score
+                };
                 feed_scores.push(feed_score);
-                if feed_score >= train.fpm_feed_min_score {
+                marginal_scores.push(marginal.score);
+                marginal_conflicts.push(marginal.conflict);
+                marginal_novelties.push(marginal.novelty);
+                marginal_redundancies.push(marginal.redundancy);
+                if marginal.score >= train.fpm_feed_min_score {
+                    fpm_marginal_accept_count += 1;
+                }
+                if admission_score >= train.fpm_feed_min_score {
                     fpm_candidate_count += 1;
                     self.fpm_feed.write_single_projected_entry(
                         k.clone(),
@@ -3511,6 +4250,20 @@ impl BlockDeqModel {
             0.0
         } else {
             feed_scores.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b))
+        };
+        let fpm_marginal_score_mean = mean_by(&marginal_scores, |x| *x);
+        let fpm_candidate_conflict_mean = mean_by(&marginal_conflicts, |x| *x);
+        let fpm_candidate_novelty_mean = mean_by(&marginal_novelties, |x| *x);
+        let fpm_candidate_redundancy_mean = mean_by(&marginal_redundancies, |x| *x);
+        let fpm_marginal_accept_rate = if fpm_projected_count > 0 {
+            fpm_marginal_accept_count as f32 / fpm_projected_count as f32
+        } else {
+            0.0
+        };
+        let fpm_candidate_accept_rate = if fpm_projected_count > 0 {
+            fpm_candidate_count as f32 / fpm_projected_count as f32
+        } else {
+            0.0
         };
         if any_memory_enabled {
             let fpm_gate_utility =
@@ -3551,9 +4304,12 @@ impl BlockDeqModel {
                 train.fpm_min_stability,
                 train.fpm_mode,
                 train.fpm_operator_lr,
+                train.fpm_batch_weighting,
+                train.fpm_batch_damping,
             );
             fpm_consolidation_accept_rate = fpm_consolidated_count as f32 / feed_len_before.max(1) as f32;
         }
+        let fpm_interference_after = compute_fpm_interference(&self.fpm.proto_keys);
         let post_logits = self.decoder.forward(&out.z_star);
         let loss_post = block_cross_entropy_loss(&post_logits, &targets);
         let (fast_gate_bias, fpm_gate_bias) = self.fusion.biases();
@@ -3620,21 +4376,68 @@ impl BlockDeqModel {
             slot_load_balance_std: out.routing_diagnostics.load_balance_std,
             cross_read_sharpness: out.routing_diagnostics.attention_sharpness,
             value_mix_weights: self.memory_projection.value_mix_weights(train.value_mode),
+            fpm_projected_count,
             fpm_feed_count: self.fpm_feed.len(),
             fpm_candidate_count,
             fpm_consolidated_count,
+            fpm_candidate_accept_rate,
             fast_write_score_mean: memory_write_score,
             fast_write_score_max: memory_write_score,
             fpm_feed_score_mean,
             fpm_feed_score_max,
+            fpm_marginal_score_mean,
+            fpm_candidate_conflict_mean,
+            fpm_candidate_novelty_mean,
+            fpm_candidate_redundancy_mean,
+            fpm_marginal_accept_rate,
             fpm_consolidation_accept_rate,
             fpm_replay_utility,
             fpm_target_rms: tensor3_rms(&fpm_target),
+            fpm_conditioning_rms: out.fpm_conditioning_rms,
+            fpm_raw_operator_delta_rms: out.fpm_raw_delta_rms,
             fpm_operator_delta_rms: tensor3_rms(&out.r_fpm),
+            memory_rms: out.memory_rms,
+            fpm_gated_rms: out.fpm_gated_rms,
+            fpm_memory_component_rms: out.fpm_memory_component_rms,
+            fpm_gated_to_retrieved_ratio: out.fpm_gated_rms / tensor3_rms(&out.r_fpm).max(1.0e-6),
+            fpm_component_to_memory_ratio: out.fpm_memory_component_rms / out.memory_rms.max(1.0e-6),
+            fpm_operator_target_cosine,
+            fpm_operator_norm_mse,
+            fpm_useful_high_mse: if fpm_utility > 0.0 && fpm_operator_norm_mse > 4.0 {
+                1.0
+            } else {
+                0.0
+            },
+            pre_deq_input_rms: out.pre_deq_input_rms,
+            pre_deq_input_cosine: out.pre_deq_input_cosine,
+            pre_deq_input_shift_rms: out.pre_deq_input_shift_rms,
+            pre_deq_alpha_entity: self.pre_deq_alpha_entity,
+            pre_deq_entity_entropy: out.pre_deq_entity_diagnostics.entropy,
+            pre_deq_entity_utilization_std: out.pre_deq_entity_diagnostics.utilization_std,
+            pre_deq_entity_collapse_ratio: out.pre_deq_entity_diagnostics.collapse_ratio,
+            pre_deq_entity_top1_confidence: out.pre_deq_entity_diagnostics.top1_confidence,
+            pre_deq_entity_readback_cosine: out.pre_deq_entity_diagnostics.readback_cosine,
+            pre_deq_entity_delta_rms: out.pre_deq_entity_diagnostics.delta_rms,
+            pre_deq_context_train_loss,
             fpm_interference_score: compute_fpm_interference(&self.fpm.proto_keys),
+            fpm_interference_before,
+            fpm_interference_after,
+            fpm_group_count: self.fpm.last_group_count(),
+            fpm_group_size_mean: self.fpm.last_group_size_mean(),
+            fpm_group_value_cosine_mean: self.fpm.last_group_value_cosine_mean(),
+            fpm_group_quality_mean: self.fpm.last_group_quality_mean(),
+            fpm_group_lr_scale_mean: self.fpm.last_group_lr_scale_mean(),
+            fpm_group_lr_mean: self.fpm.last_group_lr_mean(),
+            fpm_group_lr_damp_mean: self.fpm.last_group_lr_damp_mean(),
+            fpm_group_damped_lr_mean: self.fpm.last_group_damped_lr_mean(),
             fpm_gate_heuristic_m: heuristic_m,
             fpm_gate_learned_delta: learned_delta,
             fpm_gate_multiplier,
+            fpm_gate_policy_reward,
+            fpm_gate_g_m,
+            fpm_gate_g_u,
+            fpm_gate_lambda,
+            fpm_gate_cond_baseline,
         };
         BlockTrainStepOutput {
             h_curr: out.h_curr,
@@ -3951,6 +4754,94 @@ fn compute_fpm_interference(proto_keys: &[Vec<f32>]) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FpmMarginalAdmission {
+    score: f32,
+    conflict: f32,
+    novelty: f32,
+    redundancy: f32,
+}
+
+fn compute_fpm_marginal_admission(
+    base_write_score: f32,
+    key: &[f32],
+    value: &[f32],
+    feed_keys: &[Vec<f32>],
+    feed_values: &[Vec<f32>],
+    proto_keys: &[Vec<f32>],
+    proto_values: &[Vec<f32>],
+    conflict_penalty: f32,
+    redundancy_penalty: f32,
+    novelty_bonus_weight: f32,
+) -> FpmMarginalAdmission {
+    let value_dir = normalized(value.to_vec());
+    let mut nearest_feed_key = 0.0f32;
+    let mut nearest_proto_key = 0.0f32;
+    let mut nearest_key = 0.0f32;
+    let mut value_at_nearest_key = 0.0f32;
+    let mut best_compatible_value = 0.0f32;
+
+    for (existing_key, existing_value) in feed_keys.iter().zip(feed_values.iter()) {
+        let key_sim = cosine(key, existing_key).clamp(-1.0, 1.0);
+        nearest_feed_key = nearest_feed_key.max(key_sim);
+        let value_sim = cosine(&value_dir, &normalized(existing_value.clone())).clamp(-1.0, 1.0);
+        if key_sim > nearest_key {
+            nearest_key = key_sim;
+            value_at_nearest_key = value_sim;
+        }
+        if key_sim > 0.85 {
+            best_compatible_value = best_compatible_value.max(value_sim);
+        }
+    }
+    for (existing_key, existing_value) in proto_keys.iter().zip(proto_values.iter()) {
+        let key_sim = cosine(key, existing_key).clamp(-1.0, 1.0);
+        nearest_proto_key = nearest_proto_key.max(key_sim);
+        let value_sim = cosine(&value_dir, &normalized(existing_value.clone())).clamp(-1.0, 1.0);
+        if key_sim > nearest_key {
+            nearest_key = key_sim;
+            value_at_nearest_key = value_sim;
+        }
+        if key_sim > 0.85 {
+            best_compatible_value = best_compatible_value.max(value_sim);
+        }
+    }
+
+    let nearest_key = nearest_key.max(nearest_feed_key).max(nearest_proto_key).max(0.0);
+    let novelty = ((0.90 - nearest_key) / 0.90).clamp(0.0, 1.0);
+    let conflict = if nearest_key > 0.88 && value_at_nearest_key < 0.15 {
+        ((nearest_key - 0.88) / 0.12).clamp(0.0, 1.0)
+            * ((0.15 - value_at_nearest_key) / 1.15).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let redundancy = if nearest_key > 0.95 && value_at_nearest_key > 0.95 {
+        ((nearest_key - 0.95) / 0.05).clamp(0.0, 1.0)
+            * ((value_at_nearest_key - 0.95) / 0.05).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let compatible_reinforcement = if nearest_key > 0.85 && best_compatible_value > 0.60 {
+        0.15 * nearest_key * best_compatible_value.max(0.0)
+    } else {
+        0.0
+    };
+    let marginal_interference_delta = (nearest_key - 0.75).clamp(0.0, 1.0) * conflict.max(redundancy);
+    let novelty_bonus = novelty_bonus_weight * novelty;
+    let score = base_write_score
+        + novelty_bonus
+        + compatible_reinforcement
+        - conflict_penalty * conflict
+        - redundancy_penalty * redundancy
+        - 0.10 * marginal_interference_delta;
+
+    FpmMarginalAdmission {
+        score,
+        conflict,
+        novelty,
+        redundancy,
+    }
+}
+
 fn compute_fpm_feed_score(
     key: &[f32],
     value: &[f32],
@@ -3965,7 +4856,13 @@ fn compute_fpm_feed_score(
     let key_value_alignment = cosine(key, &normalized(value.to_vec())).abs();
     let recurrence = compute_key_recurrence(key, fast_keys, feed_keys);
     let val_rms = rms(value);
-    let rms_health = 1.0 / (1.0 + (val_rms - 1.0).abs());
+    let context_rms = rms(context);
+    let rms_ratio = if context_rms > 1.0e-6 {
+        val_rms / context_rms
+    } else {
+        0.0
+    };
+    let rms_health = (1.0 - (rms_ratio - 0.10).abs() / 0.20).clamp(0.0, 1.0);
     let transition_stability = compute_transition_stability(
         key,
         value,
@@ -3975,14 +4872,20 @@ fn compute_fpm_feed_score(
         feed_values,
     );
     let interference = compute_key_interference(key, feed_keys);
-    
-    0.35 * key_quality
-        + 0.15 * key_value_alignment
-        + 0.10 * transition_stability
-        + 0.20 * recurrence
-        + 0.15 * rms_health
-        + 0.10 * fpm_utility.max(0.0)
-        - 0.20 * interference
+    let recurrent_signal = ((recurrence - 0.50) / 0.50).clamp(0.0, 1.0);
+    let stable_signal = ((transition_stability - 0.25) / 0.75).clamp(0.0, 1.0);
+    let key_signal = ((key_quality - 0.50) / 0.50).clamp(0.0, 1.0);
+    let value_signal = key_value_alignment.clamp(0.0, 1.0);
+    let utility_signal = fpm_utility.max(0.0).clamp(0.0, 1.0);
+    let interference_penalty = interference.max(0.0).clamp(0.0, 1.0);
+
+    0.25 * key_signal
+        + 0.15 * value_signal
+        + 0.25 * recurrent_signal
+        + 0.20 * stable_signal
+        + 0.20 * rms_health
+        + 0.10 * utility_signal
+        - 0.30 * interference_penalty
 }
 
 fn build_fpm_feed_values(
@@ -3990,6 +4893,7 @@ fn build_fpm_feed_values(
     h_prev: &Tensor2,
     h_curr: &Tensor2,
     memory_value_summary: &Tensor2,
+    conditioning: &Tensor3,
     fast_values: &[Vec<f32>],
     mode: FpmTargetMode,
 ) -> Vec<Vec<f32>> {
@@ -4008,12 +4912,49 @@ fn build_fpm_feed_values(
                     &vector_scale(&delta_h, 0.35),
                 ),
                 FpmTargetMode::SmoothedDeltaH => vector_scale(&delta_h, 0.85),
+                FpmTargetMode::ScaledDeltaH | FpmTargetMode::UtilityAlignedDelta => {
+                    let cond = conditioning.row(bi, ti);
+                    let delta_rms = rms(&delta_h);
+                    if delta_rms <= 1.0e-6 {
+                        vec![0.0; delta_h.len()]
+                    } else {
+                        vector_scale(&delta_h, 0.10 * rms(&cond) / delta_rms)
+                    }
+                }
                 FpmTargetMode::HybridPhysical => vector_add(
                     &vector_scale(&delta_h, 0.80),
                     &vector_scale(&summary, 0.20),
                 ),
             };
             values.push(value);
+        }
+    }
+    values
+}
+
+fn utility_align_fpm_targets(
+    base_targets: &[Vec<f32>],
+    memory: &Tensor3,
+    fpm_utility: f32,
+    batch: usize,
+    block_len: usize,
+) -> Vec<Vec<f32>> {
+    let utility_weight = (fpm_utility.max(0.0) / 0.02).clamp(0.0, 0.65);
+    if utility_weight <= 0.0 {
+        return base_targets.to_vec();
+    }
+    let mut values = Vec::with_capacity(base_targets.len());
+    for bi in 0..batch {
+        for ti in 0..block_len {
+            let idx = bi * block_len + ti;
+            let base = &base_targets[idx];
+            let target_rms = rms(base);
+            let mut useful_dir = memory.row(bi, ti);
+            renorm_vec_rms(&mut useful_dir, target_rms);
+            values.push(vector_add(
+                &vector_scale(base, 1.0 - utility_weight),
+                &vector_scale(&useful_dir, utility_weight),
+            ));
         }
     }
     values
@@ -4034,6 +4975,302 @@ fn build_fpm_conditioning(
             0.5 * (x.get(bi, ti, di) + h_prev.get(bi, di)) + 0.5 * q.get(bi, ti, di)
         }),
     }
+}
+
+fn build_pre_deq_input_context(
+    x: &Tensor3,
+    mode: PreDeqInputContextMode,
+    alpha_entity: f32,
+) -> Tensor3 {
+    match mode {
+        PreDeqInputContextMode::Raw => x.clone(),
+        PreDeqInputContextMode::ResidualEntity => {
+            build_pre_deq_entity_context_with_weights(x, alpha_entity, false)
+        }
+        PreDeqInputContextMode::ResidualCompetitiveEntity => {
+            build_pre_deq_entity_context_with_weights(x, alpha_entity, true)
+        }
+    }
+}
+
+fn build_pre_deq_entity_context_with_weights(
+    x: &Tensor3,
+    alpha_entity: f32,
+    competitive: bool,
+) -> Tensor3 {
+    if x.k == 0 || x.d == 0 || alpha_entity.abs() <= 1.0e-8 {
+        return x.clone();
+    }
+    let entity_count = x.k.min(4).max(1);
+    let mut out = Tensor3::zeros(x.b, x.k, x.d);
+
+    for bi in 0..x.b {
+        let weights = if competitive {
+            pre_deq_competitive_entity_weights(x, bi, entity_count)
+        } else {
+            pre_deq_anchor_entity_weights(x, bi, entity_count)
+        };
+        let entities = pre_deq_entity_centers_from_weights(x, bi, entity_count, &weights);
+        for ti in 0..x.k {
+            let x_rms = row_rms3(x, bi, ti);
+            let mut delta = vec![0.0f32; x.d];
+            let mut delta_ss = 0.0;
+            for di in 0..x.d {
+                let mut read = 0.0;
+                for ei in 0..entity_count {
+                    read += weights[ti * entity_count + ei] * entities[ei * x.d + di];
+                }
+                let scaled = alpha_entity * (read - x.get(bi, ti, di));
+                delta[di] = scaled;
+                delta_ss += scaled * scaled;
+            }
+            let delta_rms = (delta_ss / x.d.max(1) as f32).sqrt();
+            let scale = if x_rms > 1.0e-6 && delta_rms > 0.20 * x_rms {
+                (0.20 * x_rms) / delta_rms
+            } else {
+                1.0
+            };
+            for di in 0..x.d {
+                out.set(bi, ti, di, x.get(bi, ti, di) + scale * delta[di]);
+            }
+        }
+    }
+
+    out
+}
+
+fn pre_deq_entity_anchor(entity_idx: usize, dim_idx: usize) -> f32 {
+    let phase = ((entity_idx + 1) * (dim_idx + 3)) as f32 * 0.173;
+    phase.sin()
+}
+
+fn pre_deq_anchor_entity_weights(x: &Tensor3, bi: usize, entity_count: usize) -> Vec<f32> {
+    let mut weights = vec![0.0f32; x.k * entity_count];
+    let inv_sqrt_d = 1.0 / (x.d.max(1) as f32).sqrt();
+    for ti in 0..x.k {
+        let mut max_logit = f32::NEG_INFINITY;
+        let mut logits = vec![0.0f32; entity_count];
+        for ei in 0..entity_count {
+            let mut dot = 0.0;
+            for di in 0..x.d {
+                dot += x.get(bi, ti, di) * pre_deq_entity_anchor(ei, di);
+            }
+            let logit = 2.0 * dot * inv_sqrt_d;
+            logits[ei] = logit;
+            max_logit = max_logit.max(logit);
+        }
+        let mut denom = 0.0;
+        for ei in 0..entity_count {
+            let value = (logits[ei] - max_logit).exp();
+            weights[ti * entity_count + ei] = value;
+            denom += value;
+        }
+        if denom > 1.0e-8 {
+            for ei in 0..entity_count {
+                weights[ti * entity_count + ei] /= denom;
+            }
+        }
+    }
+    weights
+}
+
+fn pre_deq_competitive_entity_weights(x: &Tensor3, bi: usize, entity_count: usize) -> Vec<f32> {
+    let mut centers = vec![0.0f32; entity_count * x.d];
+    for ei in 0..entity_count {
+        let ti = ((ei * x.k) + x.k / 2) / entity_count;
+        let ti = ti.min(x.k.saturating_sub(1));
+        for di in 0..x.d {
+            centers[ei * x.d + di] = x.get(bi, ti, di);
+        }
+    }
+
+    let mut weights = vec![0.0f32; x.k * entity_count];
+    for _ in 0..2 {
+        for ti in 0..x.k {
+            let mut max_logit = f32::NEG_INFINITY;
+            let mut logits = vec![0.0f32; entity_count];
+            let mut x_norm = 0.0;
+            for di in 0..x.d {
+                let v = x.get(bi, ti, di);
+                x_norm += v * v;
+            }
+            let x_norm = x_norm.sqrt().max(1.0e-8);
+            for ei in 0..entity_count {
+                let mut dot = 0.0;
+                let mut c_norm = 0.0;
+                for di in 0..x.d {
+                    let c = centers[ei * x.d + di];
+                    dot += x.get(bi, ti, di) * c;
+                    c_norm += c * c;
+                }
+                let cosine = dot / (x_norm * c_norm.sqrt().max(1.0e-8));
+                let logit = 8.0 * cosine;
+                logits[ei] = logit;
+                max_logit = max_logit.max(logit);
+            }
+            let mut denom = 0.0;
+            for ei in 0..entity_count {
+                let value = (logits[ei] - max_logit).exp();
+                weights[ti * entity_count + ei] = value;
+                denom += value;
+            }
+            if denom > 1.0e-8 {
+                for ei in 0..entity_count {
+                    weights[ti * entity_count + ei] /= denom;
+                }
+            }
+        }
+        centers = pre_deq_entity_centers_from_weights(x, bi, entity_count, &weights);
+    }
+
+    weights
+}
+
+fn pre_deq_entity_centers_from_weights(
+    x: &Tensor3,
+    bi: usize,
+    entity_count: usize,
+    weights: &[f32],
+) -> Vec<f32> {
+    let mut entities = vec![0.0f32; entity_count * x.d];
+    let mut entity_denoms = vec![0.0f32; entity_count];
+    for ti in 0..x.k {
+        for ei in 0..entity_count {
+            let w = weights[ti * entity_count + ei];
+            entity_denoms[ei] += w;
+            for di in 0..x.d {
+                entities[ei * x.d + di] += w * x.get(bi, ti, di);
+            }
+        }
+    }
+    for ei in 0..entity_count {
+        let denom = entity_denoms[ei].max(1.0e-8);
+        for di in 0..x.d {
+            entities[ei * x.d + di] /= denom;
+        }
+    }
+    entities
+}
+
+fn pre_deq_entity_diagnostics(
+    x: &Tensor3,
+    mode: PreDeqInputContextMode,
+) -> PreDeqEntityDiagnostics {
+    if x.b == 0 || x.k == 0 || x.d == 0 {
+        return PreDeqEntityDiagnostics::default();
+    }
+    let entity_count = x.k.min(4).max(1);
+    let norm_entropy_denom = (entity_count as f32).ln().max(1.0e-8);
+    let mut entropy_sum = 0.0;
+    let mut top1_sum = 0.0;
+    let mut readback_cos_sum = 0.0;
+    let mut delta_rms_sum = 0.0;
+    let mut collapse_sum = 0.0;
+    let mut utilization_std_sum = 0.0;
+    let mut batch_count = 0.0f32;
+    let mut token_count = 0.0f32;
+
+    for bi in 0..x.b {
+        let weights = if matches!(mode, PreDeqInputContextMode::ResidualCompetitiveEntity) {
+            pre_deq_competitive_entity_weights(x, bi, entity_count)
+        } else {
+            pre_deq_anchor_entity_weights(x, bi, entity_count)
+        };
+        let mut hard_load = vec![0.0f32; entity_count];
+        let mut soft_load = vec![0.0f32; entity_count];
+        for ti in 0..x.k {
+            let mut entropy = 0.0;
+            let mut best_ei = 0usize;
+            let mut best_w = 0.0f32;
+            for ei in 0..entity_count {
+                let w = weights[ti * entity_count + ei];
+                soft_load[ei] += w;
+                if w > best_w {
+                    best_w = w;
+                    best_ei = ei;
+                }
+                if w > 1.0e-8 {
+                    entropy -= w * w.ln();
+                }
+            }
+            hard_load[best_ei] += 1.0;
+            entropy_sum += entropy / norm_entropy_denom;
+            top1_sum += best_w;
+            token_count += 1.0;
+        }
+
+        let entities = pre_deq_entity_centers_from_weights(x, bi, entity_count, &weights);
+        for ti in 0..x.k {
+            let mut dot = 0.0;
+            let mut x_ss = 0.0;
+            let mut read_ss = 0.0;
+            let mut delta_ss = 0.0;
+            for di in 0..x.d {
+                let mut read = 0.0;
+                for ei in 0..entity_count {
+                    read += weights[ti * entity_count + ei] * entities[ei * x.d + di];
+                }
+                let x_v = x.get(bi, ti, di);
+                let delta = read - x_v;
+                dot += x_v * read;
+                x_ss += x_v * x_v;
+                read_ss += read * read;
+                delta_ss += delta * delta;
+            }
+            let denom = (x_ss.sqrt() * read_ss.sqrt()).max(1.0e-8);
+            readback_cos_sum += dot / denom;
+            delta_rms_sum += (delta_ss / x.d.max(1) as f32).sqrt();
+        }
+
+        let mean_soft = x.k as f32 / entity_count as f32;
+        let mut util_ss = 0.0;
+        let mut max_hard = 0.0f32;
+        for ei in 0..entity_count {
+            let centered = soft_load[ei] - mean_soft;
+            util_ss += centered * centered;
+            max_hard = max_hard.max(hard_load[ei]);
+        }
+        utilization_std_sum += (util_ss / entity_count as f32).sqrt() / mean_soft.max(1.0e-8);
+        collapse_sum += max_hard / x.k.max(1) as f32;
+        batch_count += 1.0;
+    }
+
+    PreDeqEntityDiagnostics {
+        entropy: entropy_sum / token_count.max(1.0),
+        utilization_std: utilization_std_sum / batch_count.max(1.0),
+        collapse_ratio: collapse_sum / batch_count.max(1.0),
+        top1_confidence: top1_sum / token_count.max(1.0),
+        readback_cosine: readback_cos_sum / token_count.max(1.0),
+        delta_rms: delta_rms_sum / token_count.max(1.0),
+    }
+}
+
+fn row_rms3(t: &Tensor3, bi: usize, ti: usize) -> f32 {
+    let mut ss = 0.0;
+    for di in 0..t.d {
+        let v = t.get(bi, ti, di);
+        ss += v * v;
+    }
+    (ss / t.d.max(1) as f32).sqrt()
+}
+
+fn tensor3_pair_diagnostics(a: &Tensor3, b: &Tensor3) -> (f32, f32, f32) {
+    assert_same_3d(a, b);
+    let rms = tensor3_rms(a);
+    let mut shift_ss = 0.0;
+    let mut dot = 0.0;
+    let mut aa = 0.0;
+    let mut bb = 0.0;
+    for (x, y) in a.data.iter().zip(b.data.iter()) {
+        let diff = x - y;
+        shift_ss += diff * diff;
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    let shift = (shift_ss / a.data.len().max(1) as f32).sqrt();
+    let cosine = dot / (aa.sqrt() * bb.sqrt()).max(1.0e-8);
+    (rms, cosine, shift)
 }
 
 fn fpm_entry_quality(meta: &FastMemoryMeta) -> f32 {
@@ -4166,6 +5403,9 @@ fn retrieve_latent_bank_with_indices(
         used,
         RetrievalStats {
             mean_similarity: sim_sum / sim_n.max(1) as f32,
+            mean_conditioning_rms: 0.0,
+            mean_raw_delta_rms: 0.0,
+            mean_post_delta_rms: 0.0,
         },
     )
 }
@@ -4377,6 +5617,34 @@ fn tensor_mse(a: &Tensor3, b: &Tensor3) -> f32 {
         / a.data.len().max(1) as f32
 }
 
+fn tensor3_mean_row_cosine(a: &Tensor3, b: &Tensor3) -> f32 {
+    assert_same_3d(a, b);
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for bi in 0..a.b {
+        for ti in 0..a.k {
+            sum += cosine(&a.row(bi, ti), &b.row(bi, ti));
+            count += 1;
+        }
+    }
+    sum / count.max(1) as f32
+}
+
+fn mean_pairwise_cosine(vectors: &[Vec<f32>]) -> f32 {
+    if vectors.len() <= 1 {
+        return 1.0;
+    }
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for i in 0..vectors.len() {
+        for j in (i + 1)..vectors.len() {
+            sum += cosine(&vectors[i], &vectors[j]);
+            count += 1;
+        }
+    }
+    sum / count.max(1) as f32
+}
+
 fn mse_vec(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b.iter())
@@ -4582,10 +5850,17 @@ mod tests {
             0,
         );
         let mut fpm = SlowFpmMemory::new(4, 2, 2);
-        fpm.consolidate_from_fast_filtered(&fast, 1.0, 0.0, 0.0, FpmMode::OperatorLowRank, 0.1);
+        fpm.consolidate_from_fast_filtered(&fast, 1.0, 0.0, 0.0, FpmMode::OperatorLowRank, 0.1, false, false);
         let query = Tensor3::from_fn(1, 1, 2, |_, _, d| if d == 0 { 1.0 } else { 0.0 });
         let conditioning = query.clone();
-        let (out, _) = fpm.retrieve(&query, &conditioning, 1, 0.0, FpmMode::OperatorLowRank);
+        let (out, _) = fpm.retrieve(
+            &query,
+            &conditioning,
+            1,
+            0.0,
+            FpmMode::OperatorLowRank,
+            FpmRetrievalQualityMode::Linear,
+        );
         assert_eq!((out.b, out.k, out.d), (1, 1, 2));
     }
 
