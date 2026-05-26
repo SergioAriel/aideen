@@ -32,8 +32,12 @@ impl BucketStats {
         let mut neg = 0;
         let mut zero = 0;
         for &v in &self.values {
-            if v < min { min = v; }
-            if v > max { max = v; }
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
             if v > 1.0e-7 {
                 pos += 1;
             } else if v < -1.0e-7 {
@@ -53,6 +57,7 @@ fn main() {
     let batch = env_usize("AIDEEN_BLOCK_DEQ_BATCH", 2);
     let block_len = env_usize("AIDEEN_BLOCK_DEQ_K", 8);
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 4);
+    let token_seed = env_usize("AIDEEN_BLOCK_DEQ_TOKEN_SEED", 0);
     let field_mode = std::env::var("AIDEEN_BLOCK_DEQ_MODE")
         .ok()
         .map(|v| DeqFieldMode::parse(&v))
@@ -61,7 +66,11 @@ fn main() {
     let use_fpm_memory = env_bool("AIDEEN_BLOCK_DEQ_FPM", false);
     let slot_count = env_usize(
         "AIDEEN_BLOCK_DEQ_SLOTS",
-        if matches!(field_mode, DeqFieldMode::Slots) { 4 } else { 1 },
+        if matches!(field_mode, DeqFieldMode::Slots) {
+            4
+        } else {
+            1
+        },
     );
     let projection_rank = env_usize("AIDEEN_BLOCK_DEQ_PROJ_RANK", 32);
     let mixer_mode = std::env::var("AIDEEN_BLOCK_DEQ_MIXER")
@@ -127,8 +136,7 @@ fn main() {
         env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_CONFLICT_PENALTY", 0.5);
     let fpm_marginal_redundancy_penalty =
         env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_REDUNDANCY_PENALTY", 0.25);
-    let fpm_marginal_novelty_bonus =
-        env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_NOVELTY_BONUS", 0.10);
+    let fpm_marginal_novelty_bonus = env_f32("AIDEEN_BLOCK_DEQ_FPM_MARGINAL_NOVELTY_BONUS", 0.10);
     let fpm_batch_weighting = env_bool("AIDEEN_BLOCK_DEQ_FPM_BATCH_WEIGHTING", false);
     let fpm_batch_damping = env_bool("AIDEEN_BLOCK_DEQ_FPM_BATCH_DAMPING", false);
     let value_mode = std::env::var("AIDEEN_BLOCK_DEQ_VALUE_MODE")
@@ -234,8 +242,8 @@ fn main() {
     };
     let mut total_loss = 0.0f32;
     let mut total_tokens = 0usize;
-        println!(
-            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
+    println!(
+            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
         field_mode.label(),
         config.h_slots,
         projection_rank,
@@ -246,6 +254,7 @@ fn main() {
         config.d_r,
         config.vocab_size,
         steps,
+        token_seed,
         use_memory,
         use_fpm_memory,
         value_mode.label(),
@@ -376,6 +385,10 @@ fn main() {
     let mut pre_deq_input_cos_sum = 0.0f32;
     let mut pre_deq_input_shift_sum = 0.0f32;
     let mut pre_deq_alpha_entity_sum = 0.0f32;
+    let mut pre_deq_rel_w_x_sum = 0.0f32;
+    let mut pre_deq_rel_w_prev_sum = 0.0f32;
+    let mut pre_deq_rel_w_next_sum = 0.0f32;
+    let mut pre_deq_rel_w_block_sum = 0.0f32;
     let mut pre_deq_entity_entropy_sum = 0.0f32;
     let mut pre_deq_entity_util_std_sum = 0.0f32;
     let mut pre_deq_entity_collapse_sum = 0.0f32;
@@ -387,7 +400,7 @@ fn main() {
     let second_third = 2 * steps / 3;
 
     for step in 0..steps {
-        let tokens = make_tokens(batch, block_len, step, config.vocab_size);
+        let tokens = make_tokens(batch, block_len, step, config.vocab_size, token_seed);
         let step_out =
             model.train_block_step(&tokens, batch, block_len, &h_curr, step, &train_config);
         let metrics = step_out.metrics;
@@ -435,6 +448,10 @@ fn main() {
         pre_deq_input_cos_sum += metrics.pre_deq_input_cosine;
         pre_deq_input_shift_sum += metrics.pre_deq_input_shift_rms;
         pre_deq_alpha_entity_sum += metrics.pre_deq_alpha_entity;
+        pre_deq_rel_w_x_sum += metrics.pre_deq_rel_w_x;
+        pre_deq_rel_w_prev_sum += metrics.pre_deq_rel_w_prev;
+        pre_deq_rel_w_next_sum += metrics.pre_deq_rel_w_next;
+        pre_deq_rel_w_block_sum += metrics.pre_deq_rel_w_block;
         pre_deq_entity_entropy_sum += metrics.pre_deq_entity_entropy;
         pre_deq_entity_util_std_sum += metrics.pre_deq_entity_utilization_std;
         pre_deq_entity_collapse_sum += metrics.pre_deq_entity_collapse_ratio;
@@ -585,8 +602,8 @@ fn main() {
         let fpm_util = metrics.fpm_utility;
         b_total.add(fpm_util);
         // log per-step gate diagnostics when trainable gate is active
-    if fpm_trainable_gate {
-        println!(
+        if fpm_trainable_gate {
+            println!(
             "gate_diag step={} reward_mode={:?} heuristic_m={:.4} learned_delta={:+.4} multiplier={:.4} reward_ema={:.6} policy_reward={:+.6} cond_baseline={:+.6} g_m={:+.6} g_u={:+.6} lambda={:.6}",
             step,
             fpm_gate_reward_mode,
@@ -600,12 +617,12 @@ fn main() {
             metrics.fpm_gate_g_u,
             metrics.fpm_gate_lambda,
         );
-        // Phase 6E: conditional advantage routing diagnostics
-        if matches!(
-            fpm_gate_reward_mode,
-            FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced
-        ) {
-            println!(
+            // Phase 6E: conditional advantage routing diagnostics
+            if matches!(
+                fpm_gate_reward_mode,
+                FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced
+            ) {
+                println!(
                 "cond_adv_ema step={} ema_pos_fast={:+.6} ema_neg_fast={:+.6} ema_high_sim={:+.6} ema_low_sim={:+.6} ema_early={:+.6} ema_mid={:+.6} ema_late={:+.6}",
                 step,
                 model.fpm_gate_ema_pos_fast,
@@ -616,7 +633,7 @@ fn main() {
                 model.fpm_gate_ema_mid,
                 model.fpm_gate_ema_late,
             );
-        }
+            }
             let d = metrics.fpm_gate_learned_delta;
             delta_sum += d;
             delta_abs_sum += d.abs();
@@ -741,7 +758,11 @@ fn main() {
             let bin_count = 10usize;
             let bin_width = (delta_max - delta_min) / bin_count as f32;
             let mut bins = vec![0usize; bin_count];
-            for d in delta_early.iter().chain(delta_mid.iter()).chain(delta_late.iter()) {
+            for d in delta_early
+                .iter()
+                .chain(delta_mid.iter())
+                .chain(delta_late.iter())
+            {
                 let idx = ((d - delta_min) / bin_width).floor() as usize;
                 bins[idx.min(bin_count - 1)] += 1;
             }
@@ -866,6 +887,10 @@ fn main() {
     let pre_deq_input_cos_avg = pre_deq_input_cos_sum / steps_f;
     let pre_deq_input_shift_avg = pre_deq_input_shift_sum / steps_f;
     let pre_deq_alpha_entity_avg = pre_deq_alpha_entity_sum / steps_f;
+    let pre_deq_rel_w_x_avg = pre_deq_rel_w_x_sum / steps_f;
+    let pre_deq_rel_w_prev_avg = pre_deq_rel_w_prev_sum / steps_f;
+    let pre_deq_rel_w_next_avg = pre_deq_rel_w_next_sum / steps_f;
+    let pre_deq_rel_w_block_avg = pre_deq_rel_w_block_sum / steps_f;
     let pre_deq_entity_entropy_avg = pre_deq_entity_entropy_sum / steps_f;
     let pre_deq_entity_util_std_avg = pre_deq_entity_util_std_sum / steps_f;
     let pre_deq_entity_collapse_avg = pre_deq_entity_collapse_sum / steps_f;
@@ -917,12 +942,16 @@ fn main() {
     );
     println!("--- Pre-DEQ Input Context Diagnostics ---");
     println!(
-        "  pre_deq_input: mode={} input_rms={:.6} input_raw_cosine={:+.6} input_shift_rms={:.6} alpha_entity={:+.6} train_loss={:.6}",
+        "  pre_deq_input: mode={} input_rms={:.6} input_raw_cosine={:+.6} input_shift_rms={:.6} alpha_entity={:+.6} rel_w=({:+.3},{:+.3},{:+.3},{:+.3}) train_loss={:.6}",
         pre_deq_input_context_mode.label(),
         pre_deq_input_rms_avg,
         pre_deq_input_cos_avg,
         pre_deq_input_shift_avg,
         pre_deq_alpha_entity_avg,
+        pre_deq_rel_w_x_avg,
+        pre_deq_rel_w_prev_avg,
+        pre_deq_rel_w_next_avg,
+        pre_deq_rel_w_block_avg,
         pre_deq_context_train_loss_avg,
     );
     println!(
@@ -964,11 +993,18 @@ fn main() {
     );
 }
 
-fn make_tokens(batch: usize, block_len: usize, step: usize, vocab: usize) -> Vec<u32> {
+fn make_tokens(
+    batch: usize,
+    block_len: usize,
+    step: usize,
+    vocab: usize,
+    token_seed: usize,
+) -> Vec<u32> {
     let mut out = vec![0u32; batch * block_len];
     for b in 0..batch {
         for k in 0..block_len {
-            out[b * block_len + k] = ((step * block_len + k + b * 7) % vocab.max(1)) as u32;
+            out[b * block_len + k] =
+                ((token_seed + step * block_len + k + b * 7) % vocab.max(1)) as u32;
         }
     }
     out
