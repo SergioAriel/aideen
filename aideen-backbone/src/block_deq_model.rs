@@ -342,6 +342,7 @@ impl FpmTargetMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FpmConditioningMode {
     TokenState,
+    NormalizedTokenState,
     QueryState,
     QueryTokenBlend,
 }
@@ -349,6 +350,11 @@ pub enum FpmConditioningMode {
 impl FpmConditioningMode {
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
+            "normalized_token"
+            | "normalized_token_state"
+            | "norm_token"
+            | "norm_token_state"
+            | "write_condition_like" => Self::NormalizedTokenState,
             "query" | "query_state" => Self::QueryState,
             "blend" | "query_token_blend" | "qt_blend" => Self::QueryTokenBlend,
             _ => Self::TokenState,
@@ -358,8 +364,31 @@ impl FpmConditioningMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::TokenState => "token_state",
+            Self::NormalizedTokenState => "normalized_token_state",
             Self::QueryState => "query_state",
             Self::QueryTokenBlend => "query_token_blend",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpmTargetScaleMode {
+    ReadCondition,
+    TokenState,
+}
+
+impl FpmTargetScaleMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "token" | "token_state" | "unnormalized_token" | "legacy_token" => Self::TokenState,
+            _ => Self::ReadCondition,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadCondition => "read_condition",
+            Self::TokenState => "token_state",
         }
     }
 }
@@ -521,6 +550,7 @@ pub struct BlockTrainConfig {
     pub value_mode: FastValueMode,
     pub fpm_target_mode: FpmTargetMode,
     pub fpm_conditioning_mode: FpmConditioningMode,
+    pub fpm_target_scale_mode: FpmTargetScaleMode,
     pub pre_deq_input_context_mode: PreDeqInputContextMode,
     pub fpm_retrieval_quality_mode: FpmRetrievalQualityMode,
     pub consolidate_fpm: bool,
@@ -529,6 +559,9 @@ pub struct BlockTrainConfig {
     pub fpm_sim_high: f32,
     pub fpm_interf_max: f32,
     pub fpm_cond_total_steps: usize,
+    pub fpm_gate_floor: f32,
+    pub fpm_gate_prior: f32,
+    pub fpm_gate_logit_offset: f32,
     // Phase 6A: trainable residual gate
     pub fpm_trainable_gate: bool,
     pub fpm_gate_lr: f32,
@@ -623,6 +656,7 @@ impl Default for BlockTrainConfig {
             value_mode: FastValueMode::DeltaH,
             fpm_target_mode: FpmTargetMode::SmoothedDeltaH, // Default target is SmoothedDeltaH
             fpm_conditioning_mode: FpmConditioningMode::TokenState,
+            fpm_target_scale_mode: FpmTargetScaleMode::ReadCondition,
             pre_deq_input_context_mode: PreDeqInputContextMode::Raw,
             fpm_retrieval_quality_mode: FpmRetrievalQualityMode::Linear,
             consolidate_fpm: false,
@@ -631,6 +665,9 @@ impl Default for BlockTrainConfig {
             fpm_sim_high: 0.80,
             fpm_interf_max: 0.15,
             fpm_cond_total_steps: 32,
+            fpm_gate_floor: 0.0,
+            fpm_gate_prior: 0.0,
+            fpm_gate_logit_offset: 0.0,
             fpm_trainable_gate: false,
             fpm_gate_lr: 0.01,
             fpm_gate_reward_mode: FpmGateRewardMode::Original,
@@ -656,6 +693,7 @@ impl BlockTrainConfig {
             config.value_mode = FastValueMode::TokenZDeltaHSlotSummary;
             config.fpm_target_mode = FpmTargetMode::SmoothedDeltaH; // Default experimental mode
             config.fpm_conditioning_mode = FpmConditioningMode::QueryState;
+            config.fpm_target_scale_mode = FpmTargetScaleMode::ReadCondition;
             config.pre_deq_input_context_mode = PreDeqInputContextMode::Raw;
             config.fpm_retrieval_quality_mode = FpmRetrievalQualityMode::Linear;
         }
@@ -733,6 +771,20 @@ pub struct BlockTrainMetrics {
     pub fpm_replay_utility: f32,
     pub fpm_target_rms: f32,
     pub fpm_conditioning_rms: f32,
+    pub fpm_handoff_key_rms: f32,
+    pub fpm_handoff_value_rms: f32,
+    pub fpm_handoff_condition_rms: f32,
+    pub fpm_handoff_read_condition_rms: f32,
+    pub fpm_handoff_x_key_cosine: f32,
+    pub fpm_handoff_x_value_cosine: f32,
+    pub fpm_handoff_x_condition_cosine: f32,
+    pub fpm_handoff_x_read_condition_cosine: f32,
+    pub fpm_handoff_x_target_cosine: f32,
+    pub fpm_handoff_key_condition_cosine: f32,
+    pub fpm_handoff_write_read_condition_cosine: f32,
+    pub fpm_handoff_value_target_cosine: f32,
+    pub fpm_handoff_condition_target_cosine: f32,
+    pub fpm_handoff_read_condition_target_cosine: f32,
     pub fpm_raw_operator_delta_rms: f32,
     pub fpm_operator_delta_rms: f32,
     pub memory_rms: f32,
@@ -2252,6 +2304,9 @@ pub struct MemoryFusion {
     pub last_memory_rms: f32,
     pub last_fpm_gated_rms: f32,
     pub last_fpm_memory_component_rms: f32,
+    fpm_gate_floor: f32,
+    fpm_gate_prior: f32,
+    fpm_gate_logit_offset: f32,
 }
 
 impl MemoryFusion {
@@ -2267,7 +2322,22 @@ impl MemoryFusion {
             last_memory_rms: 0.0,
             last_fpm_gated_rms: 0.0,
             last_fpm_memory_component_rms: 0.0,
+            fpm_gate_floor: 0.0,
+            fpm_gate_prior: 0.0,
+            fpm_gate_logit_offset: 0.0,
         }
+    }
+
+    pub fn set_fpm_gate_floor(&mut self, floor: f32) {
+        self.fpm_gate_floor = floor.clamp(0.0, 1.0);
+    }
+
+    pub fn set_fpm_gate_prior(&mut self, prior: f32) {
+        self.fpm_gate_prior = prior.clamp(0.0, 1.0);
+    }
+
+    pub fn set_fpm_gate_logit_offset(&mut self, offset: f32) {
+        self.fpm_gate_logit_offset = offset.clamp(-8.0, 8.0);
     }
 
     pub fn forward(
@@ -2305,13 +2375,21 @@ impl MemoryFusion {
                 let x_row = x.row(bi, ti);
                 let fast_row = r_fast.row(bi, ti);
                 let fpm_row = r_fpm.row(bi, ti);
+                let fpm_row_active = rms(&fpm_row) > 1.0e-8;
                 let fast_logits = self.gate_fast.forward_vec(&concat3(&x_row, &h, &fast_row));
                 let fpm_logits = self.gate_fpm.forward_vec(&concat3(&x_row, &h, &fpm_row));
                 let mut gated_fast = vec![0.0; x.d];
                 let mut gated_fpm = vec![0.0; x.d];
                 for di in 0..x.d {
                     let gf = fast_cap.clamp(0.0, 1.0) * sigmoid(fast_logits[di] + self.fast_bias);
-                    let gs = fpm_cap.clamp(0.0, 1.0) * sigmoid(fpm_logits[di] + self.fpm_bias);
+                    let raw_gs = fpm_cap.clamp(0.0, 1.0)
+                        * sigmoid(fpm_logits[di] + self.fpm_bias + self.fpm_gate_logit_offset);
+                    let gs = if fpm_row_active {
+                        let prior_gs = self.fpm_gate_prior + (1.0 - self.fpm_gate_prior) * raw_gs;
+                        prior_gs.max(self.fpm_gate_floor.min(fpm_cap.clamp(0.0, 1.0)))
+                    } else {
+                        raw_gs
+                    };
                     gated_fast[di] = gf * fast_row[di];
                     gated_fpm[di] = gs * fpm_row[di];
                     fast_sum += gf;
@@ -3835,6 +3913,10 @@ impl BlockDeqModel {
         self.projection_rank = train.projection_rank.max(1);
         self.mixer_mode = train.mixer_mode;
         self.deq.set_mixer_mode(train.mixer_mode);
+        self.fusion.set_fpm_gate_floor(train.fpm_gate_floor);
+        self.fusion.set_fpm_gate_prior(train.fpm_gate_prior);
+        self.fusion
+            .set_fpm_gate_logit_offset(train.fpm_gate_logit_offset);
 
         let targets = next_token_targets(tokens, self.decoder.vocab_size);
         let any_memory_enabled = train.use_memory || train.use_fpm_memory;
@@ -3951,12 +4033,18 @@ impl BlockDeqModel {
         );
         let fpm_conditioning =
             build_fpm_conditioning(&out.x, h_prev, &out.query, train.fpm_conditioning_mode);
+        let fpm_target_scale_conditioning = match train.fpm_target_scale_mode {
+            FpmTargetScaleMode::ReadCondition => fpm_conditioning.clone(),
+            FpmTargetScaleMode::TokenState => {
+                build_fpm_conditioning(&out.x, h_prev, &out.query, FpmConditioningMode::TokenState)
+            }
+        };
         let fpm_target_values = build_fpm_feed_values(
             &out.x,
             h_prev,
             &out.h_curr,
             &out.memory_value_summary,
-            &fpm_conditioning,
+            &fpm_target_scale_conditioning,
             &projected_for_memory.values,
             train.fpm_target_mode,
         );
@@ -3973,6 +4061,32 @@ impl BlockDeqModel {
                 fpm_target_values
             };
         let fpm_target = tensor3_from_rows(batch, block_len, out.x.d, &fpm_target_values);
+        let fpm_key_tensor =
+            tensor3_from_rows(batch, block_len, out.x.d, &projected_for_memory.keys);
+        let fpm_value_tensor =
+            tensor3_from_rows(batch, block_len, out.x.d, &projected_for_memory.values);
+        let fpm_condition_tensor =
+            tensor3_from_rows(batch, block_len, out.x.d, &projected_for_memory.conditions);
+        let fpm_handoff_key_rms = tensor3_rms(&fpm_key_tensor);
+        let fpm_handoff_value_rms = tensor3_rms(&fpm_value_tensor);
+        let fpm_handoff_condition_rms = tensor3_rms(&fpm_condition_tensor);
+        let fpm_handoff_read_condition_rms = tensor3_rms(&fpm_conditioning);
+        let fpm_handoff_x_key_cosine = tensor3_mean_row_cosine(&out.x, &fpm_key_tensor);
+        let fpm_handoff_x_value_cosine = tensor3_mean_row_cosine(&out.x, &fpm_value_tensor);
+        let fpm_handoff_x_condition_cosine = tensor3_mean_row_cosine(&out.x, &fpm_condition_tensor);
+        let fpm_handoff_x_read_condition_cosine =
+            tensor3_mean_row_cosine(&out.x, &fpm_conditioning);
+        let fpm_handoff_x_target_cosine = tensor3_mean_row_cosine(&out.x, &fpm_target);
+        let fpm_handoff_key_condition_cosine =
+            tensor3_mean_row_cosine(&fpm_key_tensor, &fpm_condition_tensor);
+        let fpm_handoff_write_read_condition_cosine =
+            tensor3_mean_row_cosine(&fpm_condition_tensor, &fpm_conditioning);
+        let fpm_handoff_value_target_cosine =
+            tensor3_mean_row_cosine(&fpm_value_tensor, &fpm_target);
+        let fpm_handoff_condition_target_cosine =
+            tensor3_mean_row_cosine(&fpm_condition_tensor, &fpm_target);
+        let fpm_handoff_read_condition_target_cosine =
+            tensor3_mean_row_cosine(&fpm_conditioning, &fpm_target);
         let fused_target = blend_tensor3(&target_delta, &fpm_target, 0.5);
         let state_update_loss = if train.train_state_update {
             self.state_update
@@ -4524,6 +4638,20 @@ impl BlockDeqModel {
             fpm_replay_utility,
             fpm_target_rms: tensor3_rms(&fpm_target),
             fpm_conditioning_rms: out.fpm_conditioning_rms,
+            fpm_handoff_key_rms,
+            fpm_handoff_value_rms,
+            fpm_handoff_condition_rms,
+            fpm_handoff_read_condition_rms,
+            fpm_handoff_x_key_cosine,
+            fpm_handoff_x_value_cosine,
+            fpm_handoff_x_condition_cosine,
+            fpm_handoff_x_read_condition_cosine,
+            fpm_handoff_x_target_cosine,
+            fpm_handoff_key_condition_cosine,
+            fpm_handoff_write_read_condition_cosine,
+            fpm_handoff_value_target_cosine,
+            fpm_handoff_condition_target_cosine,
+            fpm_handoff_read_condition_target_cosine,
             fpm_raw_operator_delta_rms: out.fpm_raw_delta_rms,
             fpm_operator_delta_rms: tensor3_rms(&out.r_fpm),
             memory_rms: out.memory_rms,
@@ -5090,6 +5218,18 @@ fn build_fpm_conditioning(
         FpmConditioningMode::TokenState => Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
             x.get(bi, ti, di) + h_prev.get(bi, di)
         }),
+        FpmConditioningMode::NormalizedTokenState => {
+            let mut out = Tensor3::zeros(x.b, x.k, x.d);
+            for bi in 0..x.b {
+                for ti in 0..x.k {
+                    let row: Vec<f32> = (0..x.d)
+                        .map(|di| x.get(bi, ti, di) + h_prev.get(bi, di))
+                        .collect();
+                    out.write_row(bi, ti, &normalized(row));
+                }
+            }
+            out
+        }
         FpmConditioningMode::QueryState => q.clone(),
         FpmConditioningMode::QueryTokenBlend => Tensor3::from_fn(x.b, x.k, x.d, |bi, ti, di| {
             0.5 * (x.get(bi, ti, di) + h_prev.get(bi, di)) + 0.5 * q.get(bi, ti, di)

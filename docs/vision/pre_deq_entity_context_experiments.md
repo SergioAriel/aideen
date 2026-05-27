@@ -128,6 +128,65 @@ FPM separation:
 - `gate_mean_avg`: whether FPM is actually open.
 - `interference_avg`: prototype/operator interference.
 
+## FPM Handoff Finding
+
+The first handoff diagnostic on K32 seed13 with learned relation showed:
+
+```text
+write_read_condition=+0.997206
+write_condition=0.176778
+read_condition=0.921832
+target=0.092176
+read_condition_to_target=10.000741
+raw_op_rms=1.296750
+op_to_target=7.026966
+gate_mean=0.004093
+```
+
+Interpretation:
+
+- FPM write and read conditions point in almost the same direction.
+- The failure is mostly scale: FPM consolidates operators from normalized write conditions, then applies them to unnormalized read conditions about `5.2x` larger.
+- This is a structural mismatch between consolidation and retrieval, not a routing-quality issue.
+- `AIDEEN_BLOCK_DEQ_FPM_COND=normalized_token_state` is the next experimental test. It keeps the read condition direction but normalizes its row scale to match the write-condition contract.
+- A first `normalized_token_state` run fixed read/write scale but also shrank the UAD target because target scaling used the same read condition. This improved retrieval loss numerically but worsened CE (`4.0327 -> 4.0406`).
+- The next experiment must decouple operator input scale from target scale:
+  - `AIDEEN_BLOCK_DEQ_FPM_COND=normalized_token_state`
+  - `AIDEEN_BLOCK_DEQ_FPM_TARGET_SCALE=token_state`
+  - Expected: read condition stays normalized while target RMS returns near the historical `0.09` scale.
+- That decoupled run restored the target scale and greatly improved operator geometry:
+  - `read_condition_to_target`: `10.000741 -> 1.921703`
+  - `op_to_target_rms`: `7.026966 -> 1.345831`
+  - `norm_mse`: `49.690540 -> 2.834408`
+- CE still regressed (`4.0327 -> 4.0373`) and FPM remained effectively closed (`gate_mean≈0.0045`), so the current open question is whether calibrated FPM is directionally bad or simply not allowed to contribute.
+- `AIDEEN_BLOCK_DEQ_FPM_GATE_FLOOR` is a temporary, default-off diagnostic for this question. Use it only with an explicit value such as `0.05`; remove or leave disabled after deciding whether a nonzero FPM path improves CE.
+
+Anti-patch check:
+
+- This does not clamp FPM output or lower the gate to hide the symptom.
+- It restores the invariant that the operator sees the same input scale at retrieval that it saw during consolidation.
+- The target-scale override restores the separate invariant that `utility_aligned_delta` keeps the transition magnitude previously validated as useful.
+- The gate floor is not a proposed default fix. It is an intervention probe to separate signal quality from gate closure.
+- The `query_token_blend` runs show a monotonic opening curve up to about `gate_mean≈0.40`:
+  - no floor: `avg_loss=4.0187`, `utility_avg=+0.000053`, `gate_mean=0.003859`
+  - floor `0.20`: `avg_loss=4.0046`, `utility_avg=+0.007662`, `gate_mean=0.201990`
+  - floor `0.40`: `avg_loss=3.9722`, `utility_avg=+0.025001`, `gate_mean=0.400663`
+  - floor `0.60`: `avg_loss=4.0105`, `utility_avg=+0.016977`, `gate_mean=0.599851`
+- This identifies gate calibration as the active bottleneck. FPM is useful in this regime, but the learned gate closes it far below the useful operating range.
+- `AIDEEN_BLOCK_DEQ_FPM_GATE_PRIOR` is the next default-off calibration probe. Unlike a hard floor, it mixes the learned gate with an opening prior: `gate = prior + (1-prior) * learned_gate`, so learned selectivity can still open further while the path is not starved at initialization.
+- The first prior probe improved over no calibration but underperformed the hard floor at comparable gate means. That suggests uniform prior mixing changes the gate distribution in a less useful way than the intervention floor.
+- `AIDEEN_BLOCK_DEQ_FPM_GATE_LOGIT_OFFSET` is the next default-off probe. It preserves relative gate selectivity and shifts only the logit calibration: `gate = sigmoid(logit + offset)`. This directly tests whether the failure is a bias/calibration error in the FPM gate logits.
+- The first logit-offset probe was worse than both floor and baseline despite reaching comparable gate means:
+  - offset `4.5`: `avg_loss=4.0430`, `utility_avg=-0.000449`, `gate_mean=0.018149`
+  - offset `5.0`: `avg_loss=4.0624`, `utility_avg=-0.001911`, `gate_mean=0.256238`
+  - offset `5.5`: `avg_loss=4.0640`, `utility_avg=-0.003094`, `gate_mean=0.321522`
+- Classification:
+  - `FPM_GATE_FLOOR`: experimental useful. It exposes a real bandwidth requirement and produces the current best result at `0.40`, but remains a diagnostic/intervention, not a default policy.
+  - `FPM_GATE_PRIOR`: rejected as a replacement for floor in this profile. It opens FPM but underperforms at comparable gate means.
+  - `FPM_GATE_LOGIT_OFFSET`: rejected as a replacement for floor in this profile. It confirms the issue is not just a scalar logit bias.
+- The floor implementation is constrained by `fpm_cap`, so it cannot override path-level capacity limits in slot profiles.
+- It remains experimental until `utility_avg`, `target_cosine`, `op_to_target_rms`, and `avg_loss` improve together.
+
 ## Suggested next run
 
 The probe supports `AIDEEN_BLOCK_DEQ_TOKEN_SEED` as a deterministic offset for synthetic token generation. Default is `0`, so existing runs are unchanged.

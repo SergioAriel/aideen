@@ -1,7 +1,7 @@
 use aideen_backbone::block_deq_model::{
     BlockDeqModel, BlockTrainConfig, DeqFieldMode, DeqMixerMode, FastValueMode,
     FpmConditioningMode, FpmGateRewardMode, FpmMode, FpmRetrievalQualityMode, FpmTargetMode,
-    PreDeqInputContextMode, Tensor2,
+    FpmTargetScaleMode, PreDeqInputContextMode, Tensor2,
 };
 use aideen_core::state::ArchitectureConfig;
 
@@ -125,6 +125,9 @@ fn main() {
     let fpm_sim_high = env_f32("AIDEEN_BLOCK_DEQ_FPM_SIM_HIGH", 0.80);
     let fpm_interf_max = env_f32("AIDEEN_BLOCK_DEQ_FPM_INTERF_MAX", 0.15);
     let fpm_cond_total_steps = env_usize("AIDEEN_BLOCK_DEQ_FPM_COND_TOTAL_STEPS", steps);
+    let fpm_gate_floor = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_FLOOR", 0.0);
+    let fpm_gate_prior = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_PRIOR", 0.0);
+    let fpm_gate_logit_offset = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_LOGIT_OFFSET", 0.0);
     let fpm_trainable_gate = env_bool("AIDEEN_BLOCK_DEQ_FPM_TRAINABLE_GATE", false);
     let fpm_gate_lr = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_LR", 0.01);
     let fpm_gate_reward_mode = std::env::var("AIDEEN_BLOCK_DEQ_FPM_GATE_REWARD_MODE")
@@ -157,6 +160,10 @@ fn main() {
             DeqFieldMode::Slots => FpmConditioningMode::QueryState,
             DeqFieldMode::Block => FpmConditioningMode::TokenState,
         });
+    let fpm_target_scale_mode = std::env::var("AIDEEN_BLOCK_DEQ_FPM_TARGET_SCALE")
+        .ok()
+        .map(|v| FpmTargetScaleMode::parse(&v))
+        .unwrap_or(FpmTargetScaleMode::ReadCondition);
     let pre_deq_input_context_mode = std::env::var("AIDEEN_BLOCK_DEQ_PRE_DEQ_INPUT_CONTEXT")
         .ok()
         .map(|v| PreDeqInputContextMode::parse(&v))
@@ -221,6 +228,7 @@ fn main() {
         value_mode,
         fpm_target_mode,
         fpm_conditioning_mode,
+        fpm_target_scale_mode,
         pre_deq_input_context_mode,
         fpm_retrieval_quality_mode,
         consolidate_fpm,
@@ -229,6 +237,9 @@ fn main() {
         fpm_sim_high,
         fpm_interf_max,
         fpm_cond_total_steps,
+        fpm_gate_floor,
+        fpm_gate_prior,
+        fpm_gate_logit_offset,
         fpm_trainable_gate,
         fpm_gate_lr,
         fpm_gate_reward_mode: fpm_gate_reward_mode.clone(),
@@ -243,7 +254,7 @@ fn main() {
     let mut total_loss = 0.0f32;
     let mut total_tokens = 0usize;
     println!(
-            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
+            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} fpm_target_scale={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_floor={} fpm_gate_prior={} fpm_gate_logit_offset={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
         field_mode.label(),
         config.h_slots,
         projection_rank,
@@ -260,6 +271,7 @@ fn main() {
         value_mode.label(),
         fpm_target_mode.label(),
         fpm_conditioning_mode.label(),
+        fpm_target_scale_mode.label(),
         pre_deq_input_context_mode.label(),
         train_decoder,
         train_embedding,
@@ -293,6 +305,9 @@ fn main() {
         fpm_min_stability,
         fpm_consolidate_every,
         consolidate_fpm,
+        fpm_gate_floor,
+        fpm_gate_prior,
+        fpm_gate_logit_offset,
         fpm_gate_reward_mode,
         fpm_trainable_gate,
         fpm_gate_lr,
@@ -355,6 +370,20 @@ fn main() {
     let mut fpm_write_score_sum = 0.0f32;
     let mut fpm_target_rms_sum = 0.0f32;
     let mut fpm_conditioning_rms_sum = 0.0f32;
+    let mut fpm_handoff_key_rms_sum = 0.0f32;
+    let mut fpm_handoff_value_rms_sum = 0.0f32;
+    let mut fpm_handoff_condition_rms_sum = 0.0f32;
+    let mut fpm_handoff_read_condition_rms_sum = 0.0f32;
+    let mut fpm_handoff_x_key_cos_sum = 0.0f32;
+    let mut fpm_handoff_x_value_cos_sum = 0.0f32;
+    let mut fpm_handoff_x_condition_cos_sum = 0.0f32;
+    let mut fpm_handoff_x_read_condition_cos_sum = 0.0f32;
+    let mut fpm_handoff_x_target_cos_sum = 0.0f32;
+    let mut fpm_handoff_key_condition_cos_sum = 0.0f32;
+    let mut fpm_handoff_write_read_condition_cos_sum = 0.0f32;
+    let mut fpm_handoff_value_target_cos_sum = 0.0f32;
+    let mut fpm_handoff_condition_target_cos_sum = 0.0f32;
+    let mut fpm_handoff_read_condition_target_cos_sum = 0.0f32;
     let mut fpm_raw_op_rms_sum = 0.0f32;
     let mut fpm_op_rms_sum = 0.0f32;
     let mut memory_rms_sum = 0.0f32;
@@ -418,6 +447,21 @@ fn main() {
         fpm_write_score_sum += metrics.fpm_write_score;
         fpm_target_rms_sum += metrics.fpm_target_rms;
         fpm_conditioning_rms_sum += metrics.fpm_conditioning_rms;
+        fpm_handoff_key_rms_sum += metrics.fpm_handoff_key_rms;
+        fpm_handoff_value_rms_sum += metrics.fpm_handoff_value_rms;
+        fpm_handoff_condition_rms_sum += metrics.fpm_handoff_condition_rms;
+        fpm_handoff_read_condition_rms_sum += metrics.fpm_handoff_read_condition_rms;
+        fpm_handoff_x_key_cos_sum += metrics.fpm_handoff_x_key_cosine;
+        fpm_handoff_x_value_cos_sum += metrics.fpm_handoff_x_value_cosine;
+        fpm_handoff_x_condition_cos_sum += metrics.fpm_handoff_x_condition_cosine;
+        fpm_handoff_x_read_condition_cos_sum += metrics.fpm_handoff_x_read_condition_cosine;
+        fpm_handoff_x_target_cos_sum += metrics.fpm_handoff_x_target_cosine;
+        fpm_handoff_key_condition_cos_sum += metrics.fpm_handoff_key_condition_cosine;
+        fpm_handoff_write_read_condition_cos_sum += metrics.fpm_handoff_write_read_condition_cosine;
+        fpm_handoff_value_target_cos_sum += metrics.fpm_handoff_value_target_cosine;
+        fpm_handoff_condition_target_cos_sum += metrics.fpm_handoff_condition_target_cosine;
+        fpm_handoff_read_condition_target_cos_sum +=
+            metrics.fpm_handoff_read_condition_target_cosine;
         fpm_raw_op_rms_sum += metrics.fpm_raw_operator_delta_rms;
         fpm_op_rms_sum += metrics.fpm_operator_delta_rms;
         memory_rms_sum += metrics.memory_rms;
@@ -857,6 +901,22 @@ fn main() {
     let fpm_write_avg = fpm_write_score_sum / steps_f;
     let fpm_target_rms_avg = fpm_target_rms_sum / steps_f;
     let fpm_conditioning_rms_avg = fpm_conditioning_rms_sum / steps_f;
+    let fpm_handoff_key_rms_avg = fpm_handoff_key_rms_sum / steps_f;
+    let fpm_handoff_value_rms_avg = fpm_handoff_value_rms_sum / steps_f;
+    let fpm_handoff_condition_rms_avg = fpm_handoff_condition_rms_sum / steps_f;
+    let fpm_handoff_read_condition_rms_avg = fpm_handoff_read_condition_rms_sum / steps_f;
+    let fpm_handoff_x_key_cos_avg = fpm_handoff_x_key_cos_sum / steps_f;
+    let fpm_handoff_x_value_cos_avg = fpm_handoff_x_value_cos_sum / steps_f;
+    let fpm_handoff_x_condition_cos_avg = fpm_handoff_x_condition_cos_sum / steps_f;
+    let fpm_handoff_x_read_condition_cos_avg = fpm_handoff_x_read_condition_cos_sum / steps_f;
+    let fpm_handoff_x_target_cos_avg = fpm_handoff_x_target_cos_sum / steps_f;
+    let fpm_handoff_key_condition_cos_avg = fpm_handoff_key_condition_cos_sum / steps_f;
+    let fpm_handoff_write_read_condition_cos_avg =
+        fpm_handoff_write_read_condition_cos_sum / steps_f;
+    let fpm_handoff_value_target_cos_avg = fpm_handoff_value_target_cos_sum / steps_f;
+    let fpm_handoff_condition_target_cos_avg = fpm_handoff_condition_target_cos_sum / steps_f;
+    let fpm_handoff_read_condition_target_cos_avg =
+        fpm_handoff_read_condition_target_cos_sum / steps_f;
     let fpm_raw_op_rms_avg = fpm_raw_op_rms_sum / steps_f;
     let fpm_op_rms_avg = fpm_op_rms_sum / steps_f;
     let memory_rms_avg = memory_rms_sum / steps_f;
@@ -925,6 +985,34 @@ fn main() {
     println!(
         "  pipeline_shapes: target_rms_avg={:.6} conditioning_rms_avg={:.6} cond_to_target_rms={:.6} raw_op_rms_avg={:.6} raw_to_cond_rms={:.6} op_rms_avg={:.6} op_to_target_rms={:.6} interference_avg={:.6} gate_mean_avg={:.6}",
         fpm_target_rms_avg, fpm_conditioning_rms_avg, fpm_cond_to_target_ratio, fpm_raw_op_rms_avg, fpm_raw_to_cond_ratio, fpm_op_rms_avg, fpm_rms_ratio, fpm_interf_avg, fpm_gate_avg
+    );
+    println!("--- FPM Handoff Diagnostics ---");
+    println!(
+        "  handoff_cos: x_key={:+.6} x_projected_value={:+.6} x_write_condition={:+.6} x_read_condition={:+.6} x_target={:+.6}",
+        fpm_handoff_x_key_cos_avg,
+        fpm_handoff_x_value_cos_avg,
+        fpm_handoff_x_condition_cos_avg,
+        fpm_handoff_x_read_condition_cos_avg,
+        fpm_handoff_x_target_cos_avg,
+    );
+    println!(
+        "  handoff_align: key_write_condition={:+.6} write_read_condition={:+.6} projected_value_target={:+.6} write_condition_target={:+.6} read_condition_target={:+.6}",
+        fpm_handoff_key_condition_cos_avg,
+        fpm_handoff_write_read_condition_cos_avg,
+        fpm_handoff_value_target_cos_avg,
+        fpm_handoff_condition_target_cos_avg,
+        fpm_handoff_read_condition_target_cos_avg,
+    );
+    println!(
+        "  handoff_rms: key={:.6} projected_value={:.6} write_condition={:.6} read_condition={:.6} target={:.6} projected_value_to_target={:.6} write_condition_to_target={:.6} read_condition_to_target={:.6}",
+        fpm_handoff_key_rms_avg,
+        fpm_handoff_value_rms_avg,
+        fpm_handoff_condition_rms_avg,
+        fpm_handoff_read_condition_rms_avg,
+        fpm_target_rms_avg,
+        fpm_handoff_value_rms_avg / fpm_target_rms_avg.max(1.0e-6),
+        fpm_handoff_condition_rms_avg / fpm_target_rms_avg.max(1.0e-6),
+        fpm_handoff_read_condition_rms_avg / fpm_target_rms_avg.max(1.0e-6),
     );
     println!("--- FPM Signal Flow Diagnostics ---");
     println!(
