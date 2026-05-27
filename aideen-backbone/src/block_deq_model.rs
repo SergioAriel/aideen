@@ -560,6 +560,7 @@ pub struct BlockTrainConfig {
     pub fpm_interf_max: f32,
     pub fpm_cond_total_steps: usize,
     pub fpm_gate_floor: f32,
+    pub fpm_gate_min_bandwidth: f32,
     pub fpm_gate_prior: f32,
     pub fpm_gate_logit_offset: f32,
     // Phase 6A: trainable residual gate
@@ -666,6 +667,7 @@ impl Default for BlockTrainConfig {
             fpm_interf_max: 0.15,
             fpm_cond_total_steps: 32,
             fpm_gate_floor: 0.0,
+            fpm_gate_min_bandwidth: 0.0,
             fpm_gate_prior: 0.0,
             fpm_gate_logit_offset: 0.0,
             fpm_trainable_gate: false,
@@ -2305,6 +2307,7 @@ pub struct MemoryFusion {
     pub last_fpm_gated_rms: f32,
     pub last_fpm_memory_component_rms: f32,
     fpm_gate_floor: f32,
+    fpm_gate_min_bandwidth: f32,
     fpm_gate_prior: f32,
     fpm_gate_logit_offset: f32,
 }
@@ -2323,6 +2326,7 @@ impl MemoryFusion {
             last_fpm_gated_rms: 0.0,
             last_fpm_memory_component_rms: 0.0,
             fpm_gate_floor: 0.0,
+            fpm_gate_min_bandwidth: 0.0,
             fpm_gate_prior: 0.0,
             fpm_gate_logit_offset: 0.0,
         }
@@ -2330,6 +2334,10 @@ impl MemoryFusion {
 
     pub fn set_fpm_gate_floor(&mut self, floor: f32) {
         self.fpm_gate_floor = floor.clamp(0.0, 1.0);
+    }
+
+    pub fn set_fpm_gate_min_bandwidth(&mut self, bandwidth: f32) {
+        self.fpm_gate_min_bandwidth = bandwidth.clamp(0.0, 1.0);
     }
 
     pub fn set_fpm_gate_prior(&mut self, prior: f32) {
@@ -2386,7 +2394,12 @@ impl MemoryFusion {
                         * sigmoid(fpm_logits[di] + self.fpm_bias + self.fpm_gate_logit_offset);
                     let gs = if fpm_row_active {
                         let prior_gs = self.fpm_gate_prior + (1.0 - self.fpm_gate_prior) * raw_gs;
-                        prior_gs.max(self.fpm_gate_floor.min(fpm_cap.clamp(0.0, 1.0)))
+                        let cap = fpm_cap.clamp(0.0, 1.0);
+                        let min_gate = self
+                            .fpm_gate_floor
+                            .min(cap)
+                            .max(self.fpm_gate_min_bandwidth * cap);
+                        prior_gs.max(min_gate)
                     } else {
                         raw_gs
                     };
@@ -3914,6 +3927,8 @@ impl BlockDeqModel {
         self.mixer_mode = train.mixer_mode;
         self.deq.set_mixer_mode(train.mixer_mode);
         self.fusion.set_fpm_gate_floor(train.fpm_gate_floor);
+        self.fusion
+            .set_fpm_gate_min_bandwidth(train.fpm_gate_min_bandwidth);
         self.fusion.set_fpm_gate_prior(train.fpm_gate_prior);
         self.fusion
             .set_fpm_gate_logit_offset(train.fpm_gate_logit_offset);

@@ -185,6 +185,8 @@ Anti-patch check:
   - `FPM_GATE_PRIOR`: rejected as a replacement for floor in this profile. It opens FPM but underperforms at comparable gate means.
   - `FPM_GATE_LOGIT_OFFSET`: rejected as a replacement for floor in this profile. It confirms the issue is not just a scalar logit bias.
 - The floor implementation is constrained by `fpm_cap`, so it cannot override path-level capacity limits in slot profiles.
+- `AIDEEN_BLOCK_DEQ_FPM_GATE_MIN_BANDWIDTH` is the structural form of the useful floor. It is default-off and means "guarantee at least this fraction of the allowed FPM capacity": `min_gate = bandwidth * fpm_cap`.
+- In block mode, `FPM_GATE_MIN_BANDWIDTH=0.40` should reproduce `FPM_GATE_FLOOR=0.40`. In slot mode, it scales with the slot FPM cap instead of forcing an absolute gate.
 - It remains experimental until `utility_avg`, `target_cosine`, `op_to_target_rms`, and `avg_loss` improve together.
 
 ## Suggested next run

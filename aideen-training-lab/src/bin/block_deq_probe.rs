@@ -126,6 +126,7 @@ fn main() {
     let fpm_interf_max = env_f32("AIDEEN_BLOCK_DEQ_FPM_INTERF_MAX", 0.15);
     let fpm_cond_total_steps = env_usize("AIDEEN_BLOCK_DEQ_FPM_COND_TOTAL_STEPS", steps);
     let fpm_gate_floor = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_FLOOR", 0.0);
+    let fpm_gate_min_bandwidth = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_MIN_BANDWIDTH", 0.0);
     let fpm_gate_prior = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_PRIOR", 0.0);
     let fpm_gate_logit_offset = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_LOGIT_OFFSET", 0.0);
     let fpm_trainable_gate = env_bool("AIDEEN_BLOCK_DEQ_FPM_TRAINABLE_GATE", false);
@@ -238,6 +239,7 @@ fn main() {
         fpm_interf_max,
         fpm_cond_total_steps,
         fpm_gate_floor,
+        fpm_gate_min_bandwidth,
         fpm_gate_prior,
         fpm_gate_logit_offset,
         fpm_trainable_gate,
@@ -254,7 +256,7 @@ fn main() {
     let mut total_loss = 0.0f32;
     let mut total_tokens = 0usize;
     println!(
-            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} fpm_target_scale={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_floor={} fpm_gate_prior={} fpm_gate_logit_offset={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
+            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} fpm_target_scale={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_floor={} fpm_gate_min_bandwidth={} fpm_gate_prior={} fpm_gate_logit_offset={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
         field_mode.label(),
         config.h_slots,
         projection_rank,
@@ -306,6 +308,7 @@ fn main() {
         fpm_consolidate_every,
         consolidate_fpm,
         fpm_gate_floor,
+        fpm_gate_min_bandwidth,
         fpm_gate_prior,
         fpm_gate_logit_offset,
         fpm_gate_reward_mode,
