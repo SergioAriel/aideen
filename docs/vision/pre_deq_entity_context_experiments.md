@@ -194,6 +194,25 @@ Anti-patch check:
 - Classification update: `FPM_GATE_MIN_BANDWIDTH=0.40` is an experimental stable baseline for the `query_token_blend + utility_aligned_delta + token_state target scale` profile. It is not promoted to global default until slot-mode and non-synthetic/longer-profile validation pass.
 - Remaining concern: `alpha_entity≈-0.47` in long runs is close to the `-0.50` clamp, suggesting the pre-DEQ entity context may still be capacity-limited.
 
+### Pre-DEQ alpha capacity probe
+
+Target failure mode:
+Long K32 bandwidth runs pushed `alpha_entity` close to the fixed `-0.50` clamp. The hypothesis was that pre-DEQ entity context still wanted more residual authority and that the clamp might be limiting the learned relation pathway.
+
+Structural rationale:
+The tested dynamic change relaxed the finite-difference learner's `alpha_entity` clamp from `0.50` to `0.75` and `1.00`. If the clamp were the active bottleneck, the wider range should improve CE and/or FPM utility while moving `alpha_entity` beyond the old bound.
+
+Validation:
+
+| K32 seed13 bandwidth400 2000-step alpha max | avg_loss | utility_avg | alpha_entity | interpretation |
+| --- | ---: | ---: | ---: | --- |
+| 0.50 | 3.9722 | +0.025001 | -0.384854 | best of probe |
+| 0.75 | 3.9726 | +0.024019 | -0.474660 | slightly worse; still inside old bound |
+| 1.00 | 3.9726 | +0.024019 | -0.474660 | identical to 0.75 |
+
+Anti-patch conclusion:
+The alpha clamp is not the current 2000-step bottleneck. Relaxing it neither improves CE nor FPM utility, and the learned value does not need the additional range. The `AIDEEN_BLOCK_DEQ_PRE_DEQ_ALPHA_MAX` probe was therefore rejected and removed rather than left as a dead tuning knob.
+
 ## Suggested next run
 
 The probe supports `AIDEEN_BLOCK_DEQ_TOKEN_SEED` as a deterministic offset for synthetic token generation. Default is `0`, so existing runs are unchanged.
