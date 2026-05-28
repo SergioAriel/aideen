@@ -187,7 +187,12 @@ Anti-patch check:
 - The floor implementation is constrained by `fpm_cap`, so it cannot override path-level capacity limits in slot profiles.
 - `AIDEEN_BLOCK_DEQ_FPM_GATE_MIN_BANDWIDTH` is the structural form of the useful floor. It is default-off and means "guarantee at least this fraction of the allowed FPM capacity": `min_gate = bandwidth * fpm_cap`.
 - In block mode, `FPM_GATE_MIN_BANDWIDTH=0.40` should reproduce `FPM_GATE_FLOOR=0.40`. In slot mode, it scales with the slot FPM cap instead of forcing an absolute gate.
-- It remains experimental until `utility_avg`, `target_cosine`, `op_to_target_rms`, and `avg_loss` improve together.
+- Long K32 8000-step validation confirms `FPM_GATE_MIN_BANDWIDTH=0.40` against no-bandwidth controls:
+  - seed `0`: `avg_loss 2.0170 -> 1.9884`, `utility_avg +0.000028 -> +0.028525`, `gate_mean 0.001442 -> 0.400140`
+  - seed `13`: `avg_loss 1.9445 -> 1.8963`, `utility_avg +0.000040 -> +0.046280`, `gate_mean 0.001933 -> 0.400140`
+  - seed `42`: `avg_loss 2.0571 -> 2.0470`, `utility_avg +0.000066 -> +0.004465`, `gate_mean 0.001903 -> 0.400159`
+- Classification update: `FPM_GATE_MIN_BANDWIDTH=0.40` is an experimental stable baseline for the `query_token_blend + utility_aligned_delta + token_state target scale` profile. It is not promoted to global default until slot-mode and non-synthetic/longer-profile validation pass.
+- Remaining concern: `alpha_entity≈-0.47` in long runs is close to the `-0.50` clamp, suggesting the pre-DEQ entity context may still be capacity-limited.
 
 ## Suggested next run
 
