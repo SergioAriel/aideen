@@ -592,6 +592,8 @@ pub enum FpmGateRewardMode {
     ConditionalAdvantage,
     /// E: conditional advantage with harm-balanced negative updates to prevent global opening.
     ConditionalBalanced,
+    /// F: reward follows retrieval advantage, not only local CE ablation utility.
+    RetrievalAdvantage,
     /// Original (Phase 6C): reward = fpm_utility - fast_retrieval_loss
     Original,
 }
@@ -607,6 +609,9 @@ impl FpmGateRewardMode {
             }
             "balanced" | "conditional_balanced" | "balanced_advantage" | "e" => {
                 Self::ConditionalBalanced
+            }
+            "retrieval_advantage" | "retrieval" | "retrieval_quality" | "f" => {
+                Self::RetrievalAdvantage
             }
             _ => Self::Original,
         }
@@ -827,6 +832,9 @@ pub struct BlockTrainMetrics {
     pub fpm_gate_heuristic_m: f32,
     pub fpm_gate_learned_delta: f32,
     pub fpm_gate_multiplier: f32,
+    pub fpm_gate_base_cap: f32,
+    pub fpm_gate_cap: f32,
+    pub fpm_gate_desired_mean: f32,
     // Phase 6D: reward diagnostics
     pub fpm_gate_policy_reward: f32,
     pub fpm_gate_g_m: f32,
@@ -2480,6 +2488,14 @@ impl MemoryFusion {
                 let sum = fast_err + fpm_err + 1.0e-6;
                 let desired_fast = fast_cap.clamp(0.0, 1.0) * clamp01(fpm_err / sum);
                 let desired_fpm = fpm_cap.clamp(0.0, 1.0) * clamp01(fast_err / sum);
+                let current_fast = fast_cap.clamp(0.0, 1.0)
+                    * sigmoid(self.gate_fast.forward_vec(&feature_fast)[0] + self.fast_bias);
+                let current_fpm = fpm_cap.clamp(0.0, 1.0)
+                    * sigmoid(
+                        self.gate_fpm.forward_vec(&feature_fpm)[0]
+                            + self.fpm_bias
+                            + self.fpm_gate_logit_offset,
+                    );
                 fast_inputs.push(feature_fast);
                 fast_targets.push(vec![logit(desired_fast); x.d]);
                 fpm_inputs.push(feature_fpm);
@@ -2488,8 +2504,8 @@ impl MemoryFusion {
                 let gated_fpm = vector_scale(&fpm_row, desired_fpm);
                 out_inputs.push(concat2(&gated_fast, &gated_fpm));
                 out_targets.push(target_row.clone());
-                fast_bias_grad += desired_fast - 0.5;
-                fpm_bias_grad += desired_fpm - 0.5;
+                fast_bias_grad += desired_fast - current_fast;
+                fpm_bias_grad += desired_fpm - current_fpm;
                 loss += mse_vec(&vector_add(&gated_fast, &gated_fpm), &target_row);
                 n += 1;
             }
@@ -2544,6 +2560,14 @@ impl MemoryFusion {
                 let sum = fast_err + fpm_err + 1.0e-6;
                 let desired_fast = fast_cap.clamp(0.0, 1.0) * clamp01(fpm_err / sum);
                 let desired_fpm = fpm_cap.clamp(0.0, 1.0) * clamp01(fast_err / sum);
+                let current_fast = fast_cap.clamp(0.0, 1.0)
+                    * sigmoid(self.gate_fast.forward_vec(&feature_fast)[0] + self.fast_bias);
+                let current_fpm = fpm_cap.clamp(0.0, 1.0)
+                    * sigmoid(
+                        self.gate_fpm.forward_vec(&feature_fpm)[0]
+                            + self.fpm_bias
+                            + self.fpm_gate_logit_offset,
+                    );
                 fast_inputs.push(feature_fast);
                 fast_targets.push(vec![logit(desired_fast); x.d]);
                 fpm_inputs.push(feature_fpm);
@@ -2552,8 +2576,8 @@ impl MemoryFusion {
                 let gated_fpm = vector_scale(&fpm_row, desired_fpm);
                 out_inputs.push(concat2(&gated_fast, &gated_fpm));
                 out_targets.push(fused_target_row.clone());
-                fast_bias_grad += desired_fast - 0.5;
-                fpm_bias_grad += desired_fpm - 0.5;
+                fast_bias_grad += desired_fast - current_fast;
+                fpm_bias_grad += desired_fpm - current_fpm;
                 loss += mse_vec(&vector_add(&gated_fast, &gated_fpm), &fused_target_row);
                 n += 1;
             }
@@ -4152,7 +4176,11 @@ impl BlockDeqModel {
         let (heuristic_m, _interf) = if train.fpm_conditional_gate {
             let fpm_sim = out.fpm_retrieval_similarity;
             let interf = compute_fpm_interference(&self.fpm.proto_keys);
-            let mut m = if fpm_sim > train.fpm_sim_high {
+            let reward_driven_gate = matches!(
+                train.fpm_gate_reward_mode,
+                FpmGateRewardMode::RetrievalAdvantage
+            );
+            let mut m = if !reward_driven_gate && fpm_sim > train.fpm_sim_high {
                 0.35_f32
             } else {
                 1.0_f32
@@ -4160,12 +4188,14 @@ impl BlockDeqModel {
             if interf > train.fpm_interf_max {
                 m *= 0.50;
             }
-            let first_third = train.fpm_cond_total_steps / 3;
-            let second_third = 2 * train.fpm_cond_total_steps / 3;
-            if step < first_third {
-                m *= 1.15;
-            } else if step >= second_third {
-                m *= 0.75;
+            if !reward_driven_gate {
+                let first_third = train.fpm_cond_total_steps / 3;
+                let second_third = 2 * train.fpm_cond_total_steps / 3;
+                if step < first_third {
+                    m *= 1.15;
+                } else if step >= second_third {
+                    m *= 0.75;
+                }
             }
             (m, interf)
         } else {
@@ -4215,6 +4245,13 @@ impl BlockDeqModel {
         };
         let fpm_gate_multiplier = (heuristic_m * (1.0 + learned_delta)).clamp(0.10, 1.25);
         let fpm_gate_cap = base_fpm_gate_cap * fpm_gate_multiplier;
+        let fpm_gate_desired_mean = mean_dual_target_fpm_gate(
+            &out.r_fast,
+            &out.r_fpm,
+            &target_delta,
+            &fpm_target,
+            fpm_gate_cap,
+        );
 
         let fused_memory_loss = self.fusion.train_toward_dual_targets_with_caps(
             &out.x,
@@ -4233,6 +4270,7 @@ impl BlockDeqModel {
         //   UtilityOnly:        reward = fpm_utility
         //   Normalized:         reward = fpm_utility / (fast_retrieval_loss + fpm_retrieval_loss + 1e-6)
         //   RelativeToBaseline: reward = fpm_utility - running_mean_fpm_utility
+        //   RetrievalAdvantage: reward tracks whether FPM retrieval beats fast retrieval
         //   Original:           reward = fpm_utility - fast_retrieval_loss
         // g_m = -base * d_fpm * policy_reward  (negative sign: when reward > 0, gradient pushes
         //   bias up → multiplier up → gate opens. When reward < 0, bias down → gate closes.)
@@ -4311,6 +4349,18 @@ impl BlockDeqModel {
                     } else {
                         advantage
                     }
+                }
+                FpmGateRewardMode::RetrievalAdvantage => {
+                    // Local CE ablations are noisy because FPM can improve the training trajectory
+                    // before it improves the immediate loss. Reward the structural condition the
+                    // gate actually controls: whether the retrieved FPM operator is a better
+                    // target match than the fast-memory read. Keep the utility term as a small
+                    // local safety signal, not the primary learning target.
+                    let retrieval_advantage = ((fast_retrieval_loss - fpm_retrieval_loss)
+                        / (fast_retrieval_loss + fpm_retrieval_loss + 1.0e-6))
+                        .clamp(-1.0, 1.0);
+                    let local_utility_advantage = fpm_utility - self.fpm_gate_reward_ema;
+                    0.01 * retrieval_advantage + 0.25 * local_utility_advantage
                 }
                 FpmGateRewardMode::Original => fpm_utility - fast_retrieval_loss,
             };
@@ -4711,6 +4761,9 @@ impl BlockDeqModel {
             fpm_gate_heuristic_m: heuristic_m,
             fpm_gate_learned_delta: learned_delta,
             fpm_gate_multiplier,
+            fpm_gate_base_cap: base_fpm_gate_cap,
+            fpm_gate_cap,
+            fpm_gate_desired_mean,
             fpm_gate_policy_reward,
             fpm_gate_g_m,
             fpm_gate_g_u,
@@ -5658,6 +5711,29 @@ fn memory_path_controls(
             (0.35, 0.20, slot_scale)
         }
     }
+}
+
+fn mean_dual_target_fpm_gate(
+    r_fast: &Tensor3,
+    r_fpm: &Tensor3,
+    fast_target: &Tensor3,
+    fpm_target: &Tensor3,
+    fpm_cap: f32,
+) -> f32 {
+    assert_same_3d(r_fast, fast_target);
+    assert_same_3d(r_fpm, fpm_target);
+    let mut sum_desired = 0.0;
+    let mut n = 0usize;
+    let cap = fpm_cap.clamp(0.0, 1.0);
+    for bi in 0..r_fast.b {
+        for ti in 0..r_fast.k {
+            let fast_err = mse_vec(&r_fast.row(bi, ti), &fast_target.row(bi, ti));
+            let fpm_err = mse_vec(&r_fpm.row(bi, ti), &fpm_target.row(bi, ti));
+            sum_desired += cap * clamp01(fast_err / (fast_err + fpm_err + 1.0e-6));
+            n += 1;
+        }
+    }
+    sum_desired / n.max(1) as f32
 }
 
 fn expand_delta_to_tokens(h_prev: &Tensor2, h_curr: &Tensor2, token_count: usize) -> Tensor3 {

@@ -301,6 +301,111 @@ Classification:
 - `FPM_GATE_MIN_BANDWIDTH=0.40`: validated useful on synthetic slots and corpus-token probe, but still experimental as a default until full trainer validation.
 - Next causal target: improve utility/reward alignment so the gate learns the longer-horizon FPM benefit instead of treating many useful bandwidth runs as locally negative.
 
+### Learned gate reward and fusion-bias invariant
+
+Target failure mode:
+No-bandwidth FPM remained almost closed even after the `retrieval_advantage`
+reward learned positive gate weights. The actor was asking for more FPM
+bandwidth, but the effective fusion gate stayed near zero.
+
+Observed before the fix:
+
+| seed | learned cap | desired FPM gate | actual gate | actual / desired | fpm_bias |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.193623 | 0.151001 | 0.002538 | 0.016806 | -3.808584 |
+| 13 | 0.186533 | 0.146231 | 0.017303 | 0.118327 | -3.810056 |
+| 42 | 0.183523 | 0.152798 | 0.018000 | 0.117804 | -3.814707 |
+
+Structural rationale:
+The actor/cap path was not the active bottleneck. The fusion target requested a
+nonzero FPM gate (`desired_fpm ~= 0.15`), but `MemoryFusion` updated the scalar
+gate bias with:
+
+```text
+bias_grad += desired_gate - 0.5
+```
+
+That is the wrong invariant. In slot mode a correct desired gate can be well
+below `0.5`; for example `desired_fpm=0.15`. Comparing that target to `0.5`
+pushes the bias downward even when the current gate is `0.01` and should open.
+The update must compare target gate to current gate:
+
+```text
+bias_grad += desired_gate - current_gate
+```
+
+Anti-patch check:
+This is not a floor, prior, gain increase, or logit offset. It does not force
+FPM open. It fixes the local control equation where the error originates:
+the scalar gate bias now moves according to tracking error against the current
+gate, not according to an unrelated global midpoint. If the gate is above the
+target it closes; if it is below the target it opens.
+
+Measurement added:
+
+- `gate_control`: compares base cap, learned cap, desired FPM gate, actual gate,
+  `actual_to_cap`, and `actual_to_desired`.
+- `gate_actor`: prints heuristic multiplier, learned delta, final multiplier,
+  fusion FPM bias, and policy reward.
+- `ctx_corr_retrieval_adv` / `ctx_corr_fpm_utility`: measures whether available
+  context features predict reward. This is diagnostic only.
+
+Validation after the fix, corpus-token slots4 K32 2000-step:
+
+| seed | avg_loss | gate_mean | desired_fpm | actual / desired | retrieval_loss | utility_avg |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1.6906 | 0.174100 | 0.148371 | 1.173404 | 0.055833 | -0.002146 |
+| 13 | 1.6874 | 0.174120 | 0.154489 | 1.127066 | 0.057184 | -0.002276 |
+| 42 | 1.7064 | 0.174689 | 0.153279 | 1.139676 | 0.059292 | -0.001548 |
+
+Comparison to prior corpus-token baselines:
+
+| profile | avg loss across seeds | gate mean | interpretation |
+| --- | ---: | ---: | --- |
+| no bandwidth, old bias | ~1.8640 | ~0.010-0.015 | FPM starved |
+| bandwidth400 intervention | ~1.7805 | ~0.087-0.089 | FPM helps if forced open |
+| bias invariant fix + retrieval advantage | ~1.6948 | ~0.174 | FPM opens through learned dynamics and beats fixed bandwidth |
+
+Interpretation:
+
+- The active failure was fusion gate bias calibration, not lack of FPM signal.
+- `retrieval_advantage` plus the bias invariant fix lets the model open FPM
+  without fixed bandwidth and improves CE beyond the bandwidth diagnostic.
+- `fpm_utility` remains negative on average despite the large CE win. This
+  further confirms that immediate local ablation utility is not a reliable
+  primary reward for FPM gate learning.
+- The fixed system slightly overtracks the desired FPM gate (`actual_to_desired
+  ~= 1.13-1.17`). This is acceptable for the current validation but should be
+  monitored in longer/full-trainer runs.
+
+Long validation after the fix, corpus-token slots4 K32 8000-step:
+
+| seed | avg_loss | ppl_proxy | gate_mean | desired_fpm | actual / desired | retrieval_loss | utility_avg |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.6531 | 1.9214 | 0.174282 | 0.125859 | 1.384745 | 0.038208 | -0.002122 |
+| 13 | 0.6582 | 1.9313 | 0.174628 | 0.128255 | 1.361572 | 0.039307 | -0.002444 |
+| 42 | 0.6610 | 1.9366 | 0.176525 | 0.140189 | 1.259196 | 0.039965 | -0.001262 |
+
+The long run strengthens the conclusion: FPM remains open without fixed
+bandwidth, retrieval loss improves further, and CE keeps improving with more
+steps. The average local `fpm_utility` is still negative, so it should not be
+used as the primary reward. It measures same-step ablation utility
+(`loss_without_fpm - loss_pre`), not cumulative training benefit from a live FPM
+path. In this profile FPM improves the learned trajectory while sometimes
+hurting or failing to help an isolated same-step ablation.
+
+Classification:
+
+- Fusion bias tracking (`desired - current`): default-stable structural fix,
+  pending broader regression validation because it affects all fusion gate
+  training paths.
+- `retrieval_advantage`: experimental useful reward mode. It is not default.
+- Disabling high-similarity closure only under `retrieval_advantage`:
+  experimental useful for this reward mode.
+- Gate control/context correlation diagnostics: temporary diagnostics. Keep
+  until full trainer validation decides whether the actor should become a
+  normal forward-time policy.
+
 ## Suggested next run
 
 The probe supports `AIDEEN_BLOCK_DEQ_TOKEN_SEED` as a deterministic offset for synthetic token generation. Default is `0`, so existing runs are unchanged.

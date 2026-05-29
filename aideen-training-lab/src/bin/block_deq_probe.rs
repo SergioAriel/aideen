@@ -54,6 +54,57 @@ impl BucketStats {
     }
 }
 
+struct CorrStats {
+    n: usize,
+    sum_x: f64,
+    sum_y: f64,
+    sum_x2: f64,
+    sum_y2: f64,
+    sum_xy: f64,
+}
+
+impl CorrStats {
+    fn new() -> Self {
+        Self {
+            n: 0,
+            sum_x: 0.0,
+            sum_y: 0.0,
+            sum_x2: 0.0,
+            sum_y2: 0.0,
+            sum_xy: 0.0,
+        }
+    }
+
+    fn add(&mut self, x: f32, y: f32) {
+        let x = x as f64;
+        let y = y as f64;
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.n += 1;
+        self.sum_x += x;
+        self.sum_y += y;
+        self.sum_x2 += x * x;
+        self.sum_y2 += y * y;
+        self.sum_xy += x * y;
+    }
+
+    fn corr(&self) -> f32 {
+        if self.n < 2 {
+            return 0.0;
+        }
+        let n = self.n as f64;
+        let cov = self.sum_xy - (self.sum_x * self.sum_y / n);
+        let var_x = self.sum_x2 - (self.sum_x * self.sum_x / n);
+        let var_y = self.sum_y2 - (self.sum_y * self.sum_y / n);
+        if var_x <= 1.0e-12 || var_y <= 1.0e-12 {
+            0.0
+        } else {
+            (cov / (var_x.sqrt() * var_y.sqrt())) as f32
+        }
+    }
+}
+
 fn main() {
     let batch = env_usize("AIDEEN_BLOCK_DEQ_BATCH", 2);
     let block_len = env_usize("AIDEEN_BLOCK_DEQ_K", 8);
@@ -425,6 +476,14 @@ fn main() {
     let mut fpm_norm_mse_sum = 0.0f32;
     let mut fpm_useful_high_mse_sum = 0.0f32;
     let mut fpm_interf_sum = 0.0f32;
+    let mut fpm_gate_heuristic_sum = 0.0f32;
+    let mut fpm_gate_delta_sum = 0.0f32;
+    let mut fpm_gate_multiplier_sum = 0.0f32;
+    let mut fpm_gate_base_cap_sum = 0.0f32;
+    let mut fpm_gate_cap_sum = 0.0f32;
+    let mut fpm_gate_desired_sum = 0.0f32;
+    let mut fpm_gate_policy_reward_sum = 0.0f32;
+    let mut fpm_gate_fpm_bias_sum = 0.0f32;
     let mut fpm_marginal_score_sum = 0.0f32;
     let mut fpm_candidate_conflict_sum = 0.0f32;
     let mut fpm_candidate_novelty_sum = 0.0f32;
@@ -455,6 +514,24 @@ fn main() {
     let mut pre_deq_entity_readback_cos_sum = 0.0f32;
     let mut pre_deq_entity_delta_rms_sum = 0.0f32;
     let mut pre_deq_context_train_loss_sum = 0.0f32;
+    let mut ctx_sim_to_retr_adv = CorrStats::new();
+    let mut ctx_interf_to_retr_adv = CorrStats::new();
+    let mut ctx_cond_rms_to_retr_adv = CorrStats::new();
+    let mut ctx_raw_op_rms_to_retr_adv = CorrStats::new();
+    let mut ctx_op_rms_to_retr_adv = CorrStats::new();
+    let mut ctx_gate_to_retr_adv = CorrStats::new();
+    let mut ctx_stage_to_retr_adv = CorrStats::new();
+    let mut ctx_sim_to_fpm_util = CorrStats::new();
+    let mut ctx_interf_to_fpm_util = CorrStats::new();
+    let mut ctx_cond_rms_to_fpm_util = CorrStats::new();
+    let mut ctx_raw_op_rms_to_fpm_util = CorrStats::new();
+    let mut ctx_op_rms_to_fpm_util = CorrStats::new();
+    let mut ctx_gate_to_fpm_util = CorrStats::new();
+    let mut ctx_stage_to_fpm_util = CorrStats::new();
+    let mut post_fast_loss_to_retr_adv = CorrStats::new();
+    let mut post_fpm_loss_to_retr_adv = CorrStats::new();
+    let mut post_target_cos_to_retr_adv = CorrStats::new();
+    let mut post_norm_mse_to_retr_adv = CorrStats::new();
     let first_third = steps / 3;
     let second_third = 2 * steps / 3;
 
@@ -536,6 +613,14 @@ fn main() {
         fpm_norm_mse_sum += metrics.fpm_operator_norm_mse;
         fpm_useful_high_mse_sum += metrics.fpm_useful_high_mse;
         fpm_interf_sum += metrics.fpm_interference_score;
+        fpm_gate_heuristic_sum += metrics.fpm_gate_heuristic_m;
+        fpm_gate_delta_sum += metrics.fpm_gate_learned_delta;
+        fpm_gate_multiplier_sum += metrics.fpm_gate_multiplier;
+        fpm_gate_base_cap_sum += metrics.fpm_gate_base_cap;
+        fpm_gate_cap_sum += metrics.fpm_gate_cap;
+        fpm_gate_desired_sum += metrics.fpm_gate_desired_mean;
+        fpm_gate_policy_reward_sum += metrics.fpm_gate_policy_reward;
+        fpm_gate_fpm_bias_sum += metrics.fpm_gate_bias;
         fpm_marginal_score_sum += metrics.fpm_marginal_score_mean;
         fpm_candidate_conflict_sum += metrics.fpm_candidate_conflict_mean;
         fpm_candidate_novelty_sum += metrics.fpm_candidate_novelty_mean;
@@ -566,6 +651,28 @@ fn main() {
         pre_deq_entity_readback_cos_sum += metrics.pre_deq_entity_readback_cosine;
         pre_deq_entity_delta_rms_sum += metrics.pre_deq_entity_delta_rms;
         pre_deq_context_train_loss_sum += metrics.pre_deq_context_train_loss;
+        let retrieval_advantage = ((metrics.fast_retrieval_loss - metrics.fpm_retrieval_loss)
+            / (metrics.fast_retrieval_loss + metrics.fpm_retrieval_loss + 1.0e-6))
+            .clamp(-1.0, 1.0);
+        let stage_progress = step as f32 / steps.max(1) as f32;
+        ctx_sim_to_retr_adv.add(metrics.fpm_retrieval_similarity, retrieval_advantage);
+        ctx_interf_to_retr_adv.add(metrics.fpm_interference_score, retrieval_advantage);
+        ctx_cond_rms_to_retr_adv.add(metrics.fpm_conditioning_rms, retrieval_advantage);
+        ctx_raw_op_rms_to_retr_adv.add(metrics.fpm_raw_operator_delta_rms, retrieval_advantage);
+        ctx_op_rms_to_retr_adv.add(metrics.fpm_operator_delta_rms, retrieval_advantage);
+        ctx_gate_to_retr_adv.add(metrics.fpm_gate_mean, retrieval_advantage);
+        ctx_stage_to_retr_adv.add(stage_progress, retrieval_advantage);
+        ctx_sim_to_fpm_util.add(metrics.fpm_retrieval_similarity, metrics.fpm_utility);
+        ctx_interf_to_fpm_util.add(metrics.fpm_interference_score, metrics.fpm_utility);
+        ctx_cond_rms_to_fpm_util.add(metrics.fpm_conditioning_rms, metrics.fpm_utility);
+        ctx_raw_op_rms_to_fpm_util.add(metrics.fpm_raw_operator_delta_rms, metrics.fpm_utility);
+        ctx_op_rms_to_fpm_util.add(metrics.fpm_operator_delta_rms, metrics.fpm_utility);
+        ctx_gate_to_fpm_util.add(metrics.fpm_gate_mean, metrics.fpm_utility);
+        ctx_stage_to_fpm_util.add(stage_progress, metrics.fpm_utility);
+        post_fast_loss_to_retr_adv.add(metrics.fast_retrieval_loss, retrieval_advantage);
+        post_fpm_loss_to_retr_adv.add(metrics.fpm_retrieval_loss, retrieval_advantage);
+        post_target_cos_to_retr_adv.add(metrics.fpm_operator_target_cosine, retrieval_advantage);
+        post_norm_mse_to_retr_adv.add(metrics.fpm_operator_norm_mse, retrieval_advantage);
         total_loss += metrics.loss_pre * (batch * block_len) as f32;
         total_tokens += batch * block_len;
         h_curr = step_out.h_curr;
@@ -1015,6 +1122,14 @@ fn main() {
     let fpm_norm_mse_avg = fpm_norm_mse_sum / steps_f;
     let fpm_useful_high_mse_rate = fpm_useful_high_mse_sum / steps_f;
     let fpm_interf_avg = fpm_interf_sum / steps_f;
+    let fpm_gate_heuristic_avg = fpm_gate_heuristic_sum / steps_f;
+    let fpm_gate_delta_avg = fpm_gate_delta_sum / steps_f;
+    let fpm_gate_multiplier_avg = fpm_gate_multiplier_sum / steps_f;
+    let fpm_gate_base_cap_avg = fpm_gate_base_cap_sum / steps_f;
+    let fpm_gate_cap_avg = fpm_gate_cap_sum / steps_f;
+    let fpm_gate_desired_avg = fpm_gate_desired_sum / steps_f;
+    let fpm_gate_policy_reward_avg = fpm_gate_policy_reward_sum / steps_f;
+    let fpm_gate_fpm_bias_avg = fpm_gate_fpm_bias_sum / steps_f;
     let fpm_marginal_score_avg = fpm_marginal_score_sum / steps_f;
     let fpm_candidate_conflict_avg = fpm_candidate_conflict_sum / steps_f;
     let fpm_candidate_novelty_avg = fpm_candidate_novelty_sum / steps_f;
@@ -1141,6 +1256,52 @@ fn main() {
     println!(
         "  utility_alignment: target_cosine={:+.6} norm_mse={:.6} useful_high_mse_rate={:.6}",
         fpm_target_cos_avg, fpm_norm_mse_avg, fpm_useful_high_mse_rate
+    );
+    println!("--- FPM Gate Control Diagnostics ---");
+    println!(
+        "  gate_control: base_cap={:.6} learned_cap={:.6} desired_fpm={:.6} actual_gate={:.6} actual_to_cap={:.6} actual_to_desired={:.6}",
+        fpm_gate_base_cap_avg,
+        fpm_gate_cap_avg,
+        fpm_gate_desired_avg,
+        fpm_gate_avg,
+        fpm_gate_avg / fpm_gate_cap_avg.max(1.0e-6),
+        fpm_gate_avg / fpm_gate_desired_avg.max(1.0e-6),
+    );
+    println!(
+        "  gate_actor: heuristic_m={:.6} learned_delta={:+.6} multiplier={:.6} fpm_bias={:+.6} policy_reward={:+.6}",
+        fpm_gate_heuristic_avg,
+        fpm_gate_delta_avg,
+        fpm_gate_multiplier_avg,
+        fpm_gate_fpm_bias_avg,
+        fpm_gate_policy_reward_avg,
+    );
+    println!("--- FPM Gate Context Alignment Diagnostics ---");
+    println!(
+        "  ctx_corr_retrieval_adv: fpm_sim={:+.6} interference={:+.6} conditioning_rms={:+.6} raw_op_rms={:+.6} op_rms={:+.6} gate_mean={:+.6} stage={:+.6}",
+        ctx_sim_to_retr_adv.corr(),
+        ctx_interf_to_retr_adv.corr(),
+        ctx_cond_rms_to_retr_adv.corr(),
+        ctx_raw_op_rms_to_retr_adv.corr(),
+        ctx_op_rms_to_retr_adv.corr(),
+        ctx_gate_to_retr_adv.corr(),
+        ctx_stage_to_retr_adv.corr(),
+    );
+    println!(
+        "  ctx_corr_fpm_utility: fpm_sim={:+.6} interference={:+.6} conditioning_rms={:+.6} raw_op_rms={:+.6} op_rms={:+.6} gate_mean={:+.6} stage={:+.6}",
+        ctx_sim_to_fpm_util.corr(),
+        ctx_interf_to_fpm_util.corr(),
+        ctx_cond_rms_to_fpm_util.corr(),
+        ctx_raw_op_rms_to_fpm_util.corr(),
+        ctx_op_rms_to_fpm_util.corr(),
+        ctx_gate_to_fpm_util.corr(),
+        ctx_stage_to_fpm_util.corr(),
+    );
+    println!(
+        "  post_corr_retrieval_adv: fast_loss={:+.6} fpm_loss={:+.6} target_cosine={:+.6} norm_mse={:+.6}",
+        post_fast_loss_to_retr_adv.corr(),
+        post_fpm_loss_to_retr_adv.corr(),
+        post_target_cos_to_retr_adv.corr(),
+        post_norm_mse_to_retr_adv.corr(),
     );
     println!("--- Pre-DEQ Input Context Diagnostics ---");
     println!(
