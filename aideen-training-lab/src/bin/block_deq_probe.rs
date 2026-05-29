@@ -4,6 +4,7 @@ use aideen_backbone::block_deq_model::{
     FpmTargetScaleMode, PreDeqInputContextMode, Tensor2,
 };
 use aideen_core::state::ArchitectureConfig;
+use std::fs;
 
 struct BucketStats {
     values: Vec<f32>,
@@ -58,6 +59,8 @@ fn main() {
     let block_len = env_usize("AIDEEN_BLOCK_DEQ_K", 8);
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 4);
     let token_seed = env_usize("AIDEEN_BLOCK_DEQ_TOKEN_SEED", 0);
+    let log_every = env_usize("AIDEEN_BLOCK_DEQ_LOG_EVERY", 1);
+    let token_file = std::env::var("AIDEEN_BLOCK_DEQ_TOKEN_FILE").ok();
     let field_mode = std::env::var("AIDEEN_BLOCK_DEQ_MODE")
         .ok()
         .map(|v| DeqFieldMode::parse(&v))
@@ -184,6 +187,10 @@ fn main() {
     };
     config.h_slots = 1;
     config.h_slots = slot_count.max(config.h_slots);
+    let corpus_tokens = token_file
+        .as_deref()
+        .map(|path| load_corpus_tokens(path, config.vocab_size));
+    let token_source = token_file.as_deref().unwrap_or("synthetic");
 
     let mut model = BlockDeqModel::new(&config, 512, 32);
     let mut h_curr = Tensor2::zeros(batch, config.d_r);
@@ -256,7 +263,7 @@ fn main() {
     let mut total_loss = 0.0f32;
     let mut total_tokens = 0usize;
     println!(
-            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} fpm_target_scale={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_floor={} fpm_gate_min_bandwidth={} fpm_gate_prior={} fpm_gate_logit_offset={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
+            "block_deq_probe mode={} slots={} proj_rank={} mixer={} fpm_mode={} batch={} block_len={} d={} vocab={} steps={} token_seed={} log_every={} token_source={} fast_memory={} fpm_memory={} value_mode={} fpm_target={} fpm_cond={} fpm_target_scale={} pre_deq_input_context={} train_decoder={} train_embedding={} train_deq={} train_state={} train_memory_proj={} train_router={} train_cross_read={} train_fpm_op={} train_pre_deq={} decoder_lr={} embed_lr={} deq_lr={} state_lr={} memory_proj_lr={} router_lr={} cross_read_lr={} fpm_op_lr={} pre_deq_lr={} gate_lr={} mem_warmup={} mem_write_min_utility={} fpm_feed_min_score={} mem_top_k={} mem_min_cosine={} mem_loss_w=({},{},{}) fpm_min_usage={} fpm_min_utility={} fpm_min_stability={} fpm_every={} consolidate_fpm={} fpm_gate_floor={} fpm_gate_min_bandwidth={} fpm_gate_prior={} fpm_gate_logit_offset={} fpm_gate_reward_mode={:?} fpm_trainable_gate={} fpm_gate_lr={}",
         field_mode.label(),
         config.h_slots,
         projection_rank,
@@ -268,6 +275,8 @@ fn main() {
         config.vocab_size,
         steps,
         token_seed,
+        log_every,
+        token_source,
         use_memory,
         use_fpm_memory,
         value_mode.label(),
@@ -450,7 +459,14 @@ fn main() {
     let second_third = 2 * steps / 3;
 
     for step in 0..steps {
-        let tokens = make_tokens(batch, block_len, step, config.vocab_size, token_seed);
+        let tokens = make_tokens(
+            batch,
+            block_len,
+            step,
+            config.vocab_size,
+            token_seed,
+            corpus_tokens.as_deref(),
+        );
         let step_out =
             model.train_block_step(&tokens, batch, block_len, &h_curr, step, &train_config);
         let metrics = step_out.metrics;
@@ -554,7 +570,8 @@ fn main() {
         total_tokens += batch * block_len;
         h_curr = step_out.h_curr;
 
-        if train_decoder {
+        let should_log_step = log_every > 0 && (step % log_every == 0 || step + 1 == steps);
+        if should_log_step && train_decoder {
             println!(
                 "step={} loss_pre={:.4} loss_train={:.4} loss_post={:.4} mem_utility={:.4} fast_utility={:.4} fpm_utility={:.4} mem_write_score={:.4} fpm_write_score={:.4} mem_write={} fast_entries={} fpm_feed={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} fast_merge={:.3e} key_sim={:.3e} fast_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} fpm_sim={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} mem_proj_loss={:.3e} fast_loss={:.3e} fpm_loss={:.3e} fused_loss={:.3e} proj=({:.3e},{:.3e},{:.3e}) routing=({:.3e},{:.3e},{:.3e},{:.3e},{:.3e}) mix={:?} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} grad_z={:.3e} embed_grad={:.3e} fpm_proj={} fpm_feed_count={} fpm_cand={} fpm_acc={:.3e} fpm_cons={} fpm_cons_rate={:.3e} fpm_replay_util={:.3e} fast_ws_mean={:.3e} fast_ws_max={:.3e} feed_s_mean={:.3e} feed_s_max={:.3e} fpm_tgt_rms={:.3e} fpm_cond_rms={:.3e} fpm_raw_op_rms={:.3e} fpm_op_rms={:.3e} fpm_interf={:.3e}",
                 step,
@@ -623,7 +640,7 @@ fn main() {
                 metrics.fpm_operator_delta_rms,
                 metrics.fpm_interference_score
             );
-        } else {
+        } else if should_log_step {
             println!(
                 "step={} loss={:.4} mem_utility={:.4} fast_utility={:.4} fpm_utility={:.4} mem_write_score={:.4} fpm_write_score={:.4} mem_write={} fast_entries={} fpm_feed={} fpm_proto={} fast_usage={:.3e} fast_util={:.3e} fast_merge={:.3e} key_sim={:.3e} fast_sim={:.3e} fpm_usage={:.3e} fpm_stab={:.3e} fpm_sim={:.3e} trans_cons={:.3e} gate_bias=({:.3e},{:.3e}) deq_iter={}/{} deq_iter_delta={} residual={:.3e} residual_delta={:.3e} deq_loss={:.3e} state_loss={:.3e} mem_proj_loss={:.3e} fast_loss={:.3e} fpm_loss={:.3e} fused_loss={:.3e} proj=({:.3e},{:.3e},{:.3e}) routing=({:.3e},{:.3e},{:.3e},{:.3e},{:.3e}) mix={:?} fast_gate={:.3e} fpm_gate={:.3e} h_rms={:.3e} fpm_proj={} fpm_feed_count={} fpm_cand={} fpm_acc={:.3e} fpm_cons={} fpm_cons_rate={:.3e} fpm_replay_util={:.3e} fast_ws_mean={:.3e} fast_ws_max={:.3e} feed_s_mean={:.3e} feed_s_max={:.3e} fpm_tgt_rms={:.3e} fpm_cond_rms={:.3e} fpm_raw_op_rms={:.3e} fpm_op_rms={:.3e} fpm_interf={:.3e}",
                 step,
@@ -692,27 +709,32 @@ fn main() {
 
         let fpm_util = metrics.fpm_utility;
         b_total.add(fpm_util);
-        // log per-step gate diagnostics when trainable gate is active
+        // Per-step gate diagnostics can be suppressed without dropping summary stats.
         if fpm_trainable_gate {
-            println!(
-            "gate_diag step={} reward_mode={:?} heuristic_m={:.4} learned_delta={:+.4} multiplier={:.4} reward_ema={:.6} policy_reward={:+.6} cond_baseline={:+.6} g_m={:+.6} g_u={:+.6} lambda={:.6}",
-            step,
-            fpm_gate_reward_mode,
-            metrics.fpm_gate_heuristic_m,
-            metrics.fpm_gate_learned_delta,
-            metrics.fpm_gate_multiplier,
-            model.fpm_gate_reward_ema,
-            metrics.fpm_gate_policy_reward,
-            metrics.fpm_gate_cond_baseline,
-            metrics.fpm_gate_g_m,
-            metrics.fpm_gate_g_u,
-            metrics.fpm_gate_lambda,
-        );
-            // Phase 6E: conditional advantage routing diagnostics
-            if matches!(
+            if should_log_step {
+                println!(
+                "gate_diag step={} reward_mode={:?} heuristic_m={:.4} learned_delta={:+.4} multiplier={:.4} reward_ema={:.6} policy_reward={:+.6} cond_baseline={:+.6} g_m={:+.6} g_u={:+.6} lambda={:.6}",
+                step,
                 fpm_gate_reward_mode,
-                FpmGateRewardMode::ConditionalAdvantage | FpmGateRewardMode::ConditionalBalanced
-            ) {
+                metrics.fpm_gate_heuristic_m,
+                metrics.fpm_gate_learned_delta,
+                metrics.fpm_gate_multiplier,
+                model.fpm_gate_reward_ema,
+                metrics.fpm_gate_policy_reward,
+                metrics.fpm_gate_cond_baseline,
+                metrics.fpm_gate_g_m,
+                metrics.fpm_gate_g_u,
+                metrics.fpm_gate_lambda,
+            );
+            }
+            // Phase 6E: conditional advantage routing diagnostics
+            if should_log_step
+                && matches!(
+                    fpm_gate_reward_mode,
+                    FpmGateRewardMode::ConditionalAdvantage
+                        | FpmGateRewardMode::ConditionalBalanced
+                )
+            {
                 println!(
                 "cond_adv_ema step={} ema_pos_fast={:+.6} ema_neg_fast={:+.6} ema_high_sim={:+.6} ema_low_sim={:+.6} ema_early={:+.6} ema_mid={:+.6} ema_late={:+.6}",
                 step,
@@ -1179,8 +1201,19 @@ fn make_tokens(
     step: usize,
     vocab: usize,
     token_seed: usize,
+    corpus_tokens: Option<&[u32]>,
 ) -> Vec<u32> {
     let mut out = vec![0u32; batch * block_len];
+    if let Some(tokens) = corpus_tokens {
+        let len = tokens.len().max(1);
+        for b in 0..batch {
+            for k in 0..block_len {
+                let idx = (token_seed + step * block_len + k + b * block_len) % len;
+                out[b * block_len + k] = tokens[idx] % vocab.max(1) as u32;
+            }
+        }
+        return out;
+    }
     for b in 0..batch {
         for k in 0..block_len {
             out[b * block_len + k] =
@@ -1188,6 +1221,21 @@ fn make_tokens(
         }
     }
     out
+}
+
+fn load_corpus_tokens(path: &str, vocab: usize) -> Vec<u32> {
+    let bytes =
+        fs::read(path).unwrap_or_else(|err| panic!("failed to read token file {}: {}", path, err));
+    let vocab = vocab.max(1) as u32;
+    let tokens: Vec<u32> = bytes
+        .into_iter()
+        .filter(|byte| !byte.is_ascii_control() || *byte == b'\n' || *byte == b'\t')
+        .map(|byte| byte as u32 % vocab)
+        .collect();
+    if tokens.is_empty() {
+        panic!("token file {} produced no corpus tokens", path);
+    }
+    tokens
 }
 
 fn env_usize(name: &str, default: usize) -> usize {

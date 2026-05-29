@@ -252,6 +252,55 @@ Validation:
 Anti-patch conclusion:
 The alpha clamp is not the current 2000-step bottleneck. Relaxing it neither improves CE nor FPM utility, and the learned value does not need the additional range. The `AIDEEN_BLOCK_DEQ_PRE_DEQ_ALPHA_MAX` probe was therefore rejected and removed rather than left as a dead tuning knob.
 
+### Non-synthetic corpus-token probe
+
+Target failure mode:
+The previous slot/FPM validation used synthetic token streams. That left open the possibility that the bandwidth win was an artifact of the generator rather than a property of the memory handoff.
+
+Structural rationale:
+`block_deq_probe` now accepts `AIDEEN_BLOCK_DEQ_TOKEN_FILE`. The file is read as real corpus bytes, filtered for printable text plus newline/tab, and deterministically projected into the probe vocab. `AIDEEN_BLOCK_DEQ_TOKEN_SEED` becomes a corpus offset. This keeps the same model, memory equations, FPM handoff, and diagnostics while changing only the token distribution.
+
+Anti-patch check:
+This is a measurement/data-source change, not a compensating dynamic. It does not alter gate equations, memory equations, learning rates, or default synthetic behavior. It restores the required validation invariant: compare synthetic and non-synthetic behavior inside the same probe surface before moving conclusions to the full trainer.
+
+Operational diagnostic fix:
+Long non-synthetic runs were initially too slow to inspect because the probe printed every step. `AIDEEN_BLOCK_DEQ_LOG_EVERY` now controls per-step logging. Default `1` preserves existing behavior; `0` suppresses per-step logs while keeping all aggregate diagnostics active. The first version accidentally skipped aggregate learned-gate summaries when logging was disabled; that was corrected so `LOG_EVERY=0` only suppresses per-step text.
+
+Validation setup:
+
+- Corpus: `aideen-bench/tinyshakespeare.txt`
+- Mode: `slots`
+- Slots: `4`
+- K: `32`
+- Steps: `2000`
+- Seeds/offsets: `0`, `13`, `42`
+- Shared profile: `residual_learned_relation_entity + query_token_blend + token_state target scale + conditional trainable FPM gate`
+- Compared `FPM_GATE_MIN_BANDWIDTH=0.0` versus `0.40`
+
+Results:
+
+| seed | no bandwidth loss | bandwidth400 loss | loss delta | no bandwidth gate | bandwidth gate | no bandwidth utility | bandwidth utility |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1.8644 | 1.7750 | -0.0894 | 0.013838 | 0.089381 | +0.000009 | -0.001026 |
+| 13 | 1.8618 | 1.7835 | -0.0783 | 0.009890 | 0.087398 | -0.000201 | -0.001876 |
+| 42 | 1.8659 | 1.7829 | -0.0830 | 0.014914 | 0.089086 | +0.000035 | -0.000752 |
+
+Interpretation:
+
+- Bandwidth improves non-synthetic corpus-token CE in all three seeds.
+- Average loss improves from `1.8640` to `1.7805` (`-0.0836`), while `ppl_proxy` moves from about `6.45` to about `5.93`.
+- The same mechanism from synthetic validation appears again: no-bandwidth leaves FPM nearly closed (`gate_mean ~= 0.010-0.015`), bandwidth keeps a real signal path (`gate_mean ~= 0.087-0.089`).
+- The per-step `fpm_utility` average is still near zero or negative under bandwidth. That is not a contradiction: the immediate ablation utility is noisy and local, while the trained trajectory with a live FPM path reaches a lower CE. Primary objective wins; utility is a diagnostic distribution, not the selection criterion.
+- `retrieval_loss_avg` improves materially with bandwidth on corpus tokens (`~0.136-0.144` down to `~0.087-0.092`), which is a mechanistic gain even when instantaneous utility is noisy.
+- Current blocker is not “FPM cannot help real text”; the blocker is that our per-step utility/reward signal is a weak proxy for the longer-horizon CE benefit.
+
+Classification:
+
+- `AIDEEN_BLOCK_DEQ_TOKEN_FILE`: default-stable measurement feature.
+- `AIDEEN_BLOCK_DEQ_LOG_EVERY`: default-stable diagnostic feature.
+- `FPM_GATE_MIN_BANDWIDTH=0.40`: validated useful on synthetic slots and corpus-token probe, but still experimental as a default until full trainer validation.
+- Next causal target: improve utility/reward alignment so the gate learns the longer-horizon FPM benefit instead of treating many useful bandwidth runs as locally negative.
+
 ## Suggested next run
 
 The probe supports `AIDEEN_BLOCK_DEQ_TOKEN_SEED` as a deterministic offset for synthetic token generation. Default is `0`, so existing runs are unchanged.
