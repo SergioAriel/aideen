@@ -370,6 +370,24 @@ fn main() {
     let mut fpm_gate_mean_sum = 0.0f32;
     let mut fpm_util_sum = 0.0f32;
     let mut fpm_replay_util_sum = 0.0f32;
+    let mut memory_util_sum = 0.0f32;
+    let mut memory_util_sq_sum = 0.0f32;
+    let mut memory_util_min = f32::INFINITY;
+    let mut memory_util_max = f32::NEG_INFINITY;
+    let mut memory_util_pos_count = 0usize;
+    let mut fast_util_sum = 0.0f32;
+    let mut fast_util_sq_sum = 0.0f32;
+    let mut fast_util_min = f32::INFINITY;
+    let mut fast_util_max = f32::NEG_INFINITY;
+    let mut fast_util_pos_count = 0usize;
+    let mut fpm_util_sq_sum = 0.0f32;
+    let mut fpm_util_min = f32::INFINITY;
+    let mut fpm_util_max = f32::NEG_INFINITY;
+    let mut fpm_util_pos_count = 0usize;
+    let mut fpm_replay_sq_sum = 0.0f32;
+    let mut fpm_replay_min = f32::INFINITY;
+    let mut fpm_replay_max = f32::NEG_INFINITY;
+    let mut fpm_replay_pos_count = 0usize;
     let mut fpm_write_score_sum = 0.0f32;
     let mut fpm_target_rms_sum = 0.0f32;
     let mut fpm_conditioning_rms_sum = 0.0f32;
@@ -447,6 +465,32 @@ fn main() {
         fpm_gate_mean_sum += metrics.fpm_gate_mean;
         fpm_util_sum += metrics.fpm_utility;
         fpm_replay_util_sum += metrics.fpm_replay_utility;
+        memory_util_sum += metrics.memory_utility;
+        memory_util_sq_sum += metrics.memory_utility * metrics.memory_utility;
+        memory_util_min = memory_util_min.min(metrics.memory_utility);
+        memory_util_max = memory_util_max.max(metrics.memory_utility);
+        if metrics.memory_utility > 0.0 {
+            memory_util_pos_count += 1;
+        }
+        fast_util_sum += metrics.fast_utility;
+        fast_util_sq_sum += metrics.fast_utility * metrics.fast_utility;
+        fast_util_min = fast_util_min.min(metrics.fast_utility);
+        fast_util_max = fast_util_max.max(metrics.fast_utility);
+        if metrics.fast_utility > 0.0 {
+            fast_util_pos_count += 1;
+        }
+        fpm_util_sq_sum += metrics.fpm_utility * metrics.fpm_utility;
+        fpm_util_min = fpm_util_min.min(metrics.fpm_utility);
+        fpm_util_max = fpm_util_max.max(metrics.fpm_utility);
+        if metrics.fpm_utility > 0.0 {
+            fpm_util_pos_count += 1;
+        }
+        fpm_replay_sq_sum += metrics.fpm_replay_utility * metrics.fpm_replay_utility;
+        fpm_replay_min = fpm_replay_min.min(metrics.fpm_replay_utility);
+        fpm_replay_max = fpm_replay_max.max(metrics.fpm_replay_utility);
+        if metrics.fpm_replay_utility > 0.0 {
+            fpm_replay_pos_count += 1;
+        }
         fpm_write_score_sum += metrics.fpm_write_score;
         fpm_target_rms_sum += metrics.fpm_target_rms;
         fpm_conditioning_rms_sum += metrics.fpm_conditioning_rms;
@@ -901,6 +945,24 @@ fn main() {
     let fpm_gate_avg = fpm_gate_mean_sum / steps_f;
     let fpm_util_avg = fpm_util_sum / steps_f;
     let fpm_replay_avg = fpm_replay_util_sum / steps_f;
+    let memory_util_avg = memory_util_sum / steps_f;
+    let fast_util_avg = fast_util_sum / steps_f;
+    let memory_util_std = (memory_util_sq_sum / steps_f - memory_util_avg * memory_util_avg)
+        .max(0.0)
+        .sqrt();
+    let fast_util_std = (fast_util_sq_sum / steps_f - fast_util_avg * fast_util_avg)
+        .max(0.0)
+        .sqrt();
+    let fpm_util_std = (fpm_util_sq_sum / steps_f - fpm_util_avg * fpm_util_avg)
+        .max(0.0)
+        .sqrt();
+    let fpm_replay_std = (fpm_replay_sq_sum / steps_f - fpm_replay_avg * fpm_replay_avg)
+        .max(0.0)
+        .sqrt();
+    let memory_util_pos_rate = memory_util_pos_count as f32 / steps_f;
+    let fast_util_pos_rate = fast_util_pos_count as f32 / steps_f;
+    let fpm_util_pos_rate = fpm_util_pos_count as f32 / steps_f;
+    let fpm_replay_pos_rate = fpm_replay_pos_count as f32 / steps_f;
     let fpm_write_avg = fpm_write_score_sum / steps_f;
     let fpm_target_rms_avg = fpm_target_rms_sum / steps_f;
     let fpm_conditioning_rms_avg = fpm_conditioning_rms_sum / steps_f;
@@ -984,6 +1046,33 @@ fn main() {
     println!(
         "  pipeline_scores: write_score_avg={:+.6} replay_util_avg={:+.6} retrieval_sim_avg={:.6} retrieval_loss_avg={:.6} utility_avg={:+.6}",
         fpm_write_avg, fpm_replay_avg, fpm_retr_sim_avg, fpm_retr_loss_avg, fpm_util_avg
+    );
+    println!("--- Memory Utility Volatility Diagnostics ---");
+    println!(
+        "  utility_volatility: memory_avg={:+.6} memory_std={:.6} memory_min={:+.6} memory_max={:+.6} memory_pos_rate={:.3} fast_avg={:+.6} fast_std={:.6} fast_min={:+.6} fast_max={:+.6} fast_pos_rate={:.3}",
+        memory_util_avg,
+        memory_util_std,
+        memory_util_min,
+        memory_util_max,
+        memory_util_pos_rate,
+        fast_util_avg,
+        fast_util_std,
+        fast_util_min,
+        fast_util_max,
+        fast_util_pos_rate
+    );
+    println!(
+        "  fpm_utility_volatility: utility_avg={:+.6} utility_std={:.6} utility_min={:+.6} utility_max={:+.6} utility_pos_rate={:.3} replay_avg={:+.6} replay_std={:.6} replay_min={:+.6} replay_max={:+.6} replay_pos_rate={:.3}",
+        fpm_util_avg,
+        fpm_util_std,
+        fpm_util_min,
+        fpm_util_max,
+        fpm_util_pos_rate,
+        fpm_replay_avg,
+        fpm_replay_std,
+        fpm_replay_min,
+        fpm_replay_max,
+        fpm_replay_pos_rate
     );
     println!(
         "  pipeline_shapes: target_rms_avg={:.6} conditioning_rms_avg={:.6} cond_to_target_rms={:.6} raw_op_rms_avg={:.6} raw_to_cond_rms={:.6} op_rms_avg={:.6} op_to_target_rms={:.6} interference_avg={:.6} gate_mean_avg={:.6}",

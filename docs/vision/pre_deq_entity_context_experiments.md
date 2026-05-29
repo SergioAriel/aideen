@@ -194,6 +194,45 @@ Anti-patch check:
 - Classification update: `FPM_GATE_MIN_BANDWIDTH=0.40` is an experimental stable baseline for the `query_token_blend + utility_aligned_delta + token_state target scale` profile. It is not promoted to global default until slot-mode and non-synthetic/longer-profile validation pass.
 - Remaining concern: `alpha_entity≈-0.47` in long runs is close to the `-0.50` clamp, suggesting the pre-DEQ entity context may still be capacity-limited.
 
+### Slot-mode validation
+
+Target failure mode:
+The block-mode result could have been an artifact of operating directly on token/block states. Slot mode changes the DEQ geometry by routing tokens into a smaller slot field before solving and cross-reading back to tokens, so FPM bandwidth must be validated there separately.
+
+Structural rationale:
+`AIDEEN_BLOCK_DEQ_MODE=slots` moves the solve from token/block states to routed slot states. `FPM_GATE_MIN_BANDWIDTH=0.40` is defined relative to the path cap, so in slot mode it should open only a capped fraction of FPM bandwidth rather than forcing an absolute block-mode gate. The observed gate around `0.08` is consistent with `0.40 * slot_cap`.
+
+Bandwidth validation, K32 slots4 2000-step:
+
+| seed | no bandwidth avg_loss | bandwidth400 avg_loss | delta | gate_mean bandwidth | interpretation |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 0 | 3.6286 | 3.3401 | -0.2885 | 0.080040 | bandwidth improves CE |
+| 13 | 3.6256 | 3.3559 | -0.2697 | 0.080011 | bandwidth improves CE |
+| 42 | 3.6227 | 3.4237 | -0.1990 | 0.080039 | bandwidth improves CE |
+
+Entity ablation with slot mode and bandwidth400:
+
+| seed | raw avg_loss | learned relation avg_loss | delta | interpretation |
+| --- | ---: | ---: | ---: | --- |
+| 0 | 3.5234 | 3.3401 | -0.1833 | learned relation still helps |
+| 13 | 3.5095 | 3.3559 | -0.1536 | learned relation still helps |
+| 42 | 3.5895 | 3.4237 | -0.1658 | learned relation still helps |
+
+Classification:
+
+- `FPM_GATE_MIN_BANDWIDTH=0.40` generalizes from block mode to slot mode in this synthetic probe.
+- `residual_learned_relation_entity` is not replaced by slots; it remains complementary and improves the representation entering the slot solve.
+- Current best synthetic profile is `slots + residual_learned_relation_entity + query_token_blend + token_state target scale + bandwidth400`.
+
+Utility metric note:
+
+- `fpm_utility` is a per-step CE ablation difference: `loss_without_fpm - loss_pre`.
+- `memory_utility` is also a per-step ablation difference: `loss_without_memory - loss_pre`.
+- `fpm_replay_utility` currently duplicates the same expression as `fpm_utility` in `block_deq_probe`.
+- These values are expected to be noisy because they compare separate forward passes while training state, memory contents, routing, and token windows move each step.
+- Slot validation showed this clearly: CE improved 3/3 seeds even when average `utility_avg` was near zero or negative for one seed. Therefore utility metrics are diagnostics, not the final objective.
+- `block_deq_probe` now prints aggregate volatility diagnostics (`std`, min/max, positive-rate) so noisy utility traces are interpreted by distribution shape rather than average alone.
+
 ### Pre-DEQ alpha capacity probe
 
 Target failure mode:
