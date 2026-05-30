@@ -153,6 +153,10 @@ impl MetricAverages {
             self.pre_deq_train_loss, self.pre_deq_alpha_entity
         );
     }
+
+    fn print_at_step(&self, label: &str, step: usize) {
+        self.print(&format!("{} step={}", label, step));
+    }
 }
 
 fn main() {
@@ -215,6 +219,7 @@ fn main() {
     let train_config = make_train_config(config.h_slots, steps);
     let mut h_curr = Tensor2::zeros(batch, config.d_r);
     let mut train_avg = MetricAverages::default();
+    let mut best_val: Option<(usize, MetricAverages)> = None;
     let started_at = std::time::Instant::now();
 
     println!(
@@ -291,7 +296,8 @@ fn main() {
                 &train_config,
                 config.d_r,
             );
-            val.print(&format!("val step={}", step_no));
+            val.print_at_step("val", step_no);
+            update_best_val(&mut best_val, step_no, &val);
         }
     }
 
@@ -306,7 +312,21 @@ fn main() {
         &train_config,
         config.d_r,
     );
+    update_best_val(&mut best_val, steps, &val);
     val.print("val_summary");
+    if let Some((best_step, best)) = best_val {
+        best.print_at_step("best_val_summary", best_step);
+    }
+}
+
+fn update_best_val(best: &mut Option<(usize, MetricAverages)>, step: usize, val: &MetricAverages) {
+    let is_better = best
+        .as_ref()
+        .map(|(_, current)| val.loss_post < current.loss_post)
+        .unwrap_or(true);
+    if is_better {
+        *best = Some((step, val.clone()));
+    }
 }
 
 fn make_train_config(slot_count: usize, steps: usize) -> BlockTrainConfig {
