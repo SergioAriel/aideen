@@ -35,6 +35,10 @@ path = "src/bin/chat.rs"
 name = "block_deq_probe"
 path = "src/bin/block_deq_probe.rs"
 
+[[bin]]
+name = "block_deq_train"
+path = "src/bin/block_deq_train.rs"
+
 [dependencies]
 aideen-core    = { path = "../aideen-core" }
 aideen-backbone = { path = "../aideen-backbone", features = ["lab"] }

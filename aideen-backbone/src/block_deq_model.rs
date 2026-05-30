@@ -3946,6 +3946,22 @@ impl BlockDeqModel {
         step: usize,
         train: &BlockTrainConfig,
     ) -> BlockTrainStepOutput {
+        let targets = next_token_targets(tokens, self.decoder.vocab_size);
+        self.train_block_step_with_targets(tokens, &targets, batch, block_len, h_prev, step, train)
+    }
+
+    pub fn train_block_step_with_targets(
+        &mut self,
+        tokens: &[u32],
+        targets: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        step: usize,
+        train: &BlockTrainConfig,
+    ) -> BlockTrainStepOutput {
+        assert_eq!(tokens.len(), batch * block_len);
+        assert_eq!(targets.len(), batch * block_len);
         self.slot_count = train.slot_count.max(1);
         self.projection_rank = train.projection_rank.max(1);
         self.mixer_mode = train.mixer_mode;
@@ -3957,7 +3973,6 @@ impl BlockDeqModel {
         self.fusion
             .set_fpm_gate_logit_offset(train.fpm_gate_logit_offset);
 
-        let targets = next_token_targets(tokens, self.decoder.vocab_size);
         let any_memory_enabled = train.use_memory || train.use_fpm_memory;
         let ablated_without_memory = if any_memory_enabled {
             Some(self.forward_block_with_options_at_step(
