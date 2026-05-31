@@ -305,6 +305,8 @@ pub enum FpmTargetMode {
     SmoothedDeltaH,
     ScaledDeltaH,
     UtilityAlignedDelta,
+    FunctionalResidual,
+    UtilityFunctionalMix,
     HybridPhysical,
 }
 
@@ -320,6 +322,10 @@ impl FpmTargetMode {
             "utility" | "utility_aligned" | "utility_aligned_delta" | "uad" => {
                 Self::UtilityAlignedDelta
             }
+            "functional_residual" | "functional" | "residual_fpm" => Self::FunctionalResidual,
+            "utility_functional_mix" | "functional_mix" | "utility_functional" | "ufm" => {
+                Self::UtilityFunctionalMix
+            }
             "hybrid" | "hybrid_physical" | "hp" => Self::HybridPhysical,
             _ => Self::DeltaH, // DeltaH is now default
         }
@@ -334,6 +340,8 @@ impl FpmTargetMode {
             Self::SmoothedDeltaH => "smoothed_delta_h",
             Self::ScaledDeltaH => "scaled_delta_h",
             Self::UtilityAlignedDelta => "utility_aligned_delta",
+            Self::FunctionalResidual => "functional_residual",
+            Self::UtilityFunctionalMix => "utility_functional_mix",
             Self::HybridPhysical => "hybrid_physical",
         }
     }
@@ -571,6 +579,9 @@ pub struct BlockTrainConfig {
     // Phase 6D-bis: gradient gain to compensate for small policy_reward magnitude
     // (default 100.0: scales g_m so that updates are effective even when fpm_utility ~1e-3)
     pub fpm_gate_gain: f32,
+    pub fpm_functional_gain_scale: f32,
+    pub fpm_functional_bootstrap_steps: usize,
+    pub fpm_functional_mix: f32,
     // Phase 7A: optional marginal admission over the existing FPM feed/prototype set.
     pub fpm_marginal_admission: bool,
     pub fpm_marginal_conflict_penalty: f32,
@@ -600,17 +611,23 @@ pub enum FpmGateRewardMode {
 
 impl FpmGateRewardMode {
     pub fn from_str(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
+        let normalized: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
             "utility_only" | "a" => Self::UtilityOnly,
+            "utilityonly" => Self::UtilityOnly,
             "normalized" | "b" => Self::Normalized,
-            "relative" | "c" => Self::RelativeToBaseline,
-            "conditional" | "conditional_advantage" | "advantage" | "d" => {
+            "relative" | "relativetobaseline" | "c" => Self::RelativeToBaseline,
+            "conditional" | "conditionaladvantage" | "advantage" | "d" => {
                 Self::ConditionalAdvantage
             }
-            "balanced" | "conditional_balanced" | "balanced_advantage" | "e" => {
+            "balanced" | "conditionalbalanced" | "balancedadvantage" | "e" => {
                 Self::ConditionalBalanced
             }
-            "retrieval_advantage" | "retrieval" | "retrieval_quality" | "f" => {
+            "retrievaladvantage" | "retrieval" | "retrievalquality" | "f" => {
                 Self::RetrievalAdvantage
             }
             _ => Self::Original,
@@ -679,6 +696,9 @@ impl Default for BlockTrainConfig {
             fpm_gate_lr: 0.01,
             fpm_gate_reward_mode: FpmGateRewardMode::Original,
             fpm_gate_gain: 100.0,
+            fpm_functional_gain_scale: 0.02,
+            fpm_functional_bootstrap_steps: 0,
+            fpm_functional_mix: 0.25,
             fpm_marginal_admission: false,
             fpm_marginal_conflict_penalty: 0.5,
             fpm_marginal_redundancy_penalty: 0.25,
@@ -802,6 +822,12 @@ pub struct BlockTrainMetrics {
     pub fpm_operator_target_cosine: f32,
     pub fpm_operator_norm_mse: f32,
     pub fpm_useful_high_mse: f32,
+    pub fpm_functional_loss_gain: f32,
+    pub fpm_functional_usefulness: f32,
+    pub fpm_functional_residual_rms: f32,
+    pub fpm_functional_target_rms: f32,
+    pub fpm_functional_target_cosine: f32,
+    pub fpm_functional_bootstrap_active: f32,
     pub pre_deq_input_rms: f32,
     pub pre_deq_input_cosine: f32,
     pub pre_deq_input_shift_rms: f32,
@@ -3509,6 +3535,47 @@ impl BlockDeqModel {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_with_train_config(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        block_len: usize,
+        h_prev: &Tensor2,
+        step: usize,
+        train: &BlockTrainConfig,
+        use_fpm_memory: bool,
+    ) -> ModelBlockOutput {
+        self.slot_count = train.slot_count.max(1);
+        self.projection_rank = train.projection_rank.max(1);
+        self.mixer_mode = train.mixer_mode;
+        self.deq.set_mixer_mode(train.mixer_mode);
+        self.fusion.set_fpm_gate_floor(train.fpm_gate_floor);
+        self.fusion
+            .set_fpm_gate_min_bandwidth(train.fpm_gate_min_bandwidth);
+        self.fusion.set_fpm_gate_prior(train.fpm_gate_prior);
+        self.fusion
+            .set_fpm_gate_logit_offset(train.fpm_gate_logit_offset);
+
+        self.forward_block_with_options_at_step(
+            tokens,
+            batch,
+            block_len,
+            h_prev,
+            train.field_mode,
+            train.fpm_mode,
+            train.fpm_conditioning_mode,
+            train.fpm_retrieval_quality_mode,
+            train.pre_deq_input_context_mode,
+            train.use_memory,
+            use_fpm_memory && train.use_fpm_memory,
+            false,
+            train.memory_retrieval_top_k,
+            train.memory_retrieval_min_cosine,
+            step,
+        )
+    }
+
     fn forward_block_with_options_at_step(
         &mut self,
         tokens: &[u32],
@@ -4093,28 +4160,118 @@ impl BlockDeqModel {
                 build_fpm_conditioning(&out.x, h_prev, &out.query, FpmConditioningMode::TokenState)
             }
         };
-        let fpm_target_values = build_fpm_feed_values(
+        let bootstrap_target_mode = if matches!(
+            train.fpm_target_mode,
+            FpmTargetMode::FunctionalResidual | FpmTargetMode::UtilityFunctionalMix
+        ) {
+            FpmTargetMode::ScaledDeltaH
+        } else {
+            train.fpm_target_mode
+        };
+        let base_fpm_target_values = build_fpm_feed_values(
             &out.x,
             h_prev,
             &out.h_curr,
             &out.memory_value_summary,
             &fpm_target_scale_conditioning,
             &projected_for_memory.values,
-            train.fpm_target_mode,
+            bootstrap_target_mode,
         );
-        let fpm_target_values =
-            if matches!(train.fpm_target_mode, FpmTargetMode::UtilityAlignedDelta) {
-                utility_align_fpm_targets(
-                    &fpm_target_values,
+        let functional_mode = matches!(
+            train.fpm_target_mode,
+            FpmTargetMode::FunctionalResidual | FpmTargetMode::UtilityFunctionalMix
+        );
+        let functional_bootstrap_active =
+            functional_mode && step < train.fpm_functional_bootstrap_steps;
+        let functional_loss_gain = fpm_utility;
+        let functional_usefulness =
+            if functional_mode && !functional_bootstrap_active && functional_loss_gain > 0.0 {
+                (functional_loss_gain / train.fpm_functional_gain_scale.max(1.0e-6)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        let functional_residual = ablated_without_fpm
+            .as_ref()
+            .map(|without_fpm| out.z_star.add_scaled(&without_fpm.z_star, -1.0));
+        let functional_residual_rms = functional_residual.as_ref().map_or(0.0, tensor3_rms);
+        let fpm_target_values = match train.fpm_target_mode {
+            FpmTargetMode::UtilityAlignedDelta => utility_align_fpm_targets(
+                &base_fpm_target_values,
+                &out.memory,
+                fpm_utility,
+                batch,
+                block_len,
+            ),
+            FpmTargetMode::FunctionalResidual => {
+                if functional_bootstrap_active {
+                    utility_align_fpm_targets(
+                        &base_fpm_target_values,
+                        &out.memory,
+                        fpm_utility,
+                        batch,
+                        block_len,
+                    )
+                } else {
+                    functional_residual
+                        .as_ref()
+                        .map(|residual| {
+                            residual
+                                .data
+                                .chunks(residual.d)
+                                .map(|row| vector_scale(&row.to_vec(), functional_usefulness))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec![vec![0.0; out.x.d]; batch * block_len])
+                }
+            }
+            FpmTargetMode::UtilityFunctionalMix => {
+                let utility_targets = utility_align_fpm_targets(
+                    &base_fpm_target_values,
                     &out.memory,
                     fpm_utility,
                     batch,
                     block_len,
-                )
-            } else {
-                fpm_target_values
-            };
+                );
+                if functional_bootstrap_active {
+                    utility_targets
+                } else {
+                    let mix = train.fpm_functional_mix.clamp(0.0, 1.0);
+                    let functional_targets = functional_residual
+                        .as_ref()
+                        .map(|residual| {
+                            residual
+                                .data
+                                .chunks(residual.d)
+                                .map(|row| vector_scale(&row.to_vec(), functional_usefulness))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|| vec![vec![0.0; out.x.d]; batch * block_len]);
+                    utility_targets
+                        .iter()
+                        .zip(functional_targets.iter())
+                        .map(|(utility, functional)| {
+                            utility
+                                .iter()
+                                .zip(functional.iter())
+                                .map(|(u, f)| (1.0 - mix) * u + mix * f)
+                                .collect()
+                        })
+                        .collect()
+                }
+            }
+            _ => base_fpm_target_values,
+        };
         let fpm_target = tensor3_from_rows(batch, block_len, out.x.d, &fpm_target_values);
+        let functional_target_rms = if functional_mode && !functional_bootstrap_active {
+            tensor3_rms(&fpm_target)
+        } else {
+            0.0
+        };
+        let functional_target_cosine = if functional_mode && !functional_bootstrap_active {
+            tensor3_mean_row_cosine(&out.r_fpm, &fpm_target)
+        } else {
+            0.0
+        };
         let fpm_key_tensor =
             tensor3_from_rows(batch, block_len, out.x.d, &projected_for_memory.keys);
         let fpm_value_tensor =
@@ -4747,6 +4904,16 @@ impl BlockDeqModel {
             } else {
                 0.0
             },
+            fpm_functional_loss_gain: functional_loss_gain,
+            fpm_functional_usefulness: functional_usefulness,
+            fpm_functional_residual_rms: functional_residual_rms,
+            fpm_functional_target_rms: functional_target_rms,
+            fpm_functional_target_cosine: functional_target_cosine,
+            fpm_functional_bootstrap_active: if functional_bootstrap_active {
+                1.0
+            } else {
+                0.0
+            },
             pre_deq_input_rms: out.pre_deq_input_rms,
             pre_deq_input_cosine: out.pre_deq_input_cosine,
             pre_deq_input_shift_rms: out.pre_deq_input_shift_rms,
@@ -5245,6 +5412,16 @@ fn build_fpm_feed_values(
                 }
                 FpmTargetMode::SmoothedDeltaH => vector_scale(&delta_h, 0.85),
                 FpmTargetMode::ScaledDeltaH | FpmTargetMode::UtilityAlignedDelta => {
+                    let cond = conditioning.row(bi, ti);
+                    let delta_rms = rms(&delta_h);
+                    if delta_rms <= 1.0e-6 {
+                        vec![0.0; delta_h.len()]
+                    } else {
+                        vector_scale(&delta_h, 0.10 * rms(&cond) / delta_rms)
+                    }
+                }
+                FpmTargetMode::FunctionalResidual => vec![0.0; x.d],
+                FpmTargetMode::UtilityFunctionalMix => {
                     let cond = conditioning.row(bi, ti);
                     let delta_rms = rms(&delta_h);
                     if delta_rms <= 1.0e-6 {

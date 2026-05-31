@@ -16,6 +16,36 @@ enum TokenMode {
     Bpe,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValMode {
+    Offset,
+    Fixed,
+}
+
+impl ValMode {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fixed" | "static" | "same" => Self::Fixed,
+            "offset" | "rolling" | "online" => Self::Offset,
+            other => panic!("unknown AIDEEN_BLOCK_DEQ_VAL_MODE={}", other),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Offset => "offset",
+            Self::Fixed => "fixed",
+        }
+    }
+
+    fn data_offset(self, checkpoint_step: usize, fixed_offset: usize) -> usize {
+        match self {
+            Self::Offset => checkpoint_step,
+            Self::Fixed => fixed_offset,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct MetricAverages {
     steps: usize,
@@ -42,8 +72,25 @@ struct MetricAverages {
     memory_rms: f32,
     target_cosine: f32,
     useful_high_mse: f32,
+    functional_loss_gain: f32,
+    functional_usefulness: f32,
+    functional_residual_rms: f32,
+    functional_target_rms: f32,
+    functional_target_cosine: f32,
+    functional_bootstrap_active: f32,
     pre_deq_train_loss: f32,
     pre_deq_alpha_entity: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrozenFpmAblationAverages {
+    steps: usize,
+    loss_on: f32,
+    loss_off: f32,
+    fpm_gate_on: f32,
+    fpm_gated_rms_on: f32,
+    memory_rms_on: f32,
+    target_cosine_on: f32,
 }
 
 impl MetricAverages {
@@ -72,6 +119,12 @@ impl MetricAverages {
         self.memory_rms += m.memory_rms;
         self.target_cosine += m.fpm_operator_target_cosine;
         self.useful_high_mse += m.fpm_useful_high_mse;
+        self.functional_loss_gain += m.fpm_functional_loss_gain;
+        self.functional_usefulness += m.fpm_functional_usefulness;
+        self.functional_residual_rms += m.fpm_functional_residual_rms;
+        self.functional_target_rms += m.fpm_functional_target_rms;
+        self.functional_target_cosine += m.fpm_functional_target_cosine;
+        self.functional_bootstrap_active += m.fpm_functional_bootstrap_active;
         self.pre_deq_train_loss += m.pre_deq_context_train_loss;
         self.pre_deq_alpha_entity += m.pre_deq_alpha_entity;
     }
@@ -101,6 +154,12 @@ impl MetricAverages {
         self.memory_rms /= denom;
         self.target_cosine /= denom;
         self.useful_high_mse /= denom;
+        self.functional_loss_gain /= denom;
+        self.functional_usefulness /= denom;
+        self.functional_residual_rms /= denom;
+        self.functional_target_rms /= denom;
+        self.functional_target_cosine /= denom;
+        self.functional_bootstrap_active /= denom;
         self.pre_deq_train_loss /= denom;
         self.pre_deq_alpha_entity /= denom;
         self
@@ -149,6 +208,15 @@ impl MetricAverages {
             self.useful_high_mse
         );
         println!(
+            "  functional: loss_gain={:+.6} usefulness={:.6} residual_rms={:.6} target_rms={:.6} target_cosine={:+.6} bootstrap_active={:.3}",
+            self.functional_loss_gain,
+            self.functional_usefulness,
+            self.functional_residual_rms,
+            self.functional_target_rms,
+            self.functional_target_cosine,
+            self.functional_bootstrap_active
+        );
+        println!(
             "  pre_deq: train_loss={:.6} alpha_entity={:+.6}",
             self.pre_deq_train_loss, self.pre_deq_alpha_entity
         );
@@ -156,6 +224,55 @@ impl MetricAverages {
 
     fn print_at_step(&self, label: &str, step: usize) {
         self.print(&format!("{} step={}", label, step));
+    }
+}
+
+impl FrozenFpmAblationAverages {
+    fn add(
+        &mut self,
+        loss_on: f32,
+        loss_off: f32,
+        out_on: &aideen_backbone::block_deq_model::ModelBlockOutput,
+    ) {
+        self.steps += 1;
+        self.loss_on += loss_on;
+        self.loss_off += loss_off;
+        self.fpm_gate_on += out_on.fpm_gate_mean;
+        self.fpm_gated_rms_on += out_on.fpm_gated_rms;
+        self.memory_rms_on += out_on.memory_rms;
+        self.target_cosine_on += out_on.fpm_retrieval_similarity;
+    }
+
+    fn scale(mut self) -> Self {
+        let denom = self.steps.max(1) as f32;
+        self.loss_on /= denom;
+        self.loss_off /= denom;
+        self.fpm_gate_on /= denom;
+        self.fpm_gated_rms_on /= denom;
+        self.memory_rms_on /= denom;
+        self.target_cosine_on /= denom;
+        self
+    }
+
+    fn print(&self, label: &str) {
+        let delta = self.loss_off - self.loss_on;
+        println!(
+            "{} steps={} loss_fpm_on={:.4} ppl_fpm_on={:.4} loss_fpm_off={:.4} ppl_fpm_off={:.4} delta_off_minus_on={:+.6}",
+            label,
+            self.steps,
+            self.loss_on,
+            self.loss_on.exp(),
+            self.loss_off,
+            self.loss_off.exp(),
+            delta,
+        );
+        println!(
+            "  frozen_fpm: gate_on={:.6} gated_rms_on={:.6} memory_rms_on={:.6} retrieval_sim_on={:.6}",
+            self.fpm_gate_on,
+            self.fpm_gated_rms_on,
+            self.memory_rms_on,
+            self.target_cosine_on,
+        );
     }
 }
 
@@ -179,6 +296,8 @@ fn main() {
     let steps = env_usize("AIDEEN_BLOCK_DEQ_STEPS", 2000);
     let val_steps = env_usize("AIDEEN_BLOCK_DEQ_VAL_STEPS", 64);
     let eval_every = env_usize("AIDEEN_BLOCK_DEQ_EVAL_EVERY", 500);
+    let val_mode = ValMode::parse(&env_string("AIDEEN_BLOCK_DEQ_VAL_MODE", "offset"));
+    let val_fixed_offset = env_usize("AIDEEN_BLOCK_DEQ_VAL_FIXED_OFFSET", 0);
     let log_every = env_usize("AIDEEN_BLOCK_DEQ_LOG_EVERY", 100);
     let token_seed = env_usize("AIDEEN_BLOCK_DEQ_TOKEN_SEED", 0);
     let train_split = env_f32("AIDEEN_BLOCK_DEQ_TRAIN_SPLIT", 0.95).clamp(0.50, 0.99);
@@ -220,10 +339,11 @@ fn main() {
     let mut h_curr = Tensor2::zeros(batch, config.d_r);
     let mut train_avg = MetricAverages::default();
     let mut best_val: Option<(usize, MetricAverages)> = None;
+    let mut best_model: Option<(usize, MetricAverages, BlockDeqModel)> = None;
     let started_at = std::time::Instant::now();
 
     println!(
-        "block_deq_train corpus={} token_source={} tokens={} train_tokens={} val_tokens={} vocab={} batch={} block_len={} d={} slots={} steps={} val_steps={} token_seed={}",
+        "block_deq_train corpus={} token_source={} tokens={} train_tokens={} val_tokens={} vocab={} batch={} block_len={} d={} slots={} steps={} val_steps={} val_mode={} val_fixed_offset={} token_seed={}",
         corpus_path,
         token_source,
         tokens.len(),
@@ -236,15 +356,18 @@ fn main() {
         config.h_slots,
         steps,
         val_steps,
+        val_mode.label(),
+        val_fixed_offset,
         token_seed
     );
     println!(
-        "config memory={} fpm={} consolidate_fpm={} gate_reward={:?} target={} cond={} target_scale={} pre_deq={} train_decoder={} train_embedding={}",
+        "config memory={} fpm={} consolidate_fpm={} gate_reward={:?} target={} functional_mix={:.3} cond={} target_scale={} pre_deq={} train_decoder={} train_embedding={}",
         train_config.use_memory,
         train_config.use_fpm_memory,
         train_config.consolidate_fpm,
         train_config.fpm_gate_reward_mode,
         train_config.fpm_target_mode.label(),
+        train_config.fpm_functional_mix,
         train_config.fpm_conditioning_mode.label(),
         train_config.fpm_target_scale_mode.label(),
         train_config.pre_deq_input_context_mode.label(),
@@ -293,11 +416,14 @@ fn main() {
                 block_len,
                 val_steps,
                 step_no,
+                val_mode.data_offset(step_no, val_fixed_offset),
                 &train_config,
                 config.d_r,
             );
             val.print_at_step("val", step_no);
-            update_best_val(&mut best_val, step_no, &val);
+            if update_best_val(&mut best_val, step_no, &val) {
+                best_model = Some((step_no, val.clone(), model.clone()));
+            }
         }
     }
 
@@ -309,17 +435,50 @@ fn main() {
         block_len,
         val_steps,
         steps,
+        val_mode.data_offset(steps, val_fixed_offset),
         &train_config,
         config.d_r,
     );
-    update_best_val(&mut best_val, steps, &val);
-    val.print("val_summary");
-    if let Some((best_step, best)) = best_val {
-        best.print_at_step("best_val_summary", best_step);
+    if update_best_val(&mut best_val, steps, &val) {
+        best_model = Some((steps, val.clone(), model.clone()));
     }
+    val.print("val_summary");
+    if let Some((best_step, best)) = best_val.as_ref() {
+        best.print_at_step("best_val_summary", *best_step);
+    }
+    if let Some((best_step, _, best_model)) = best_model.as_ref() {
+        let best_frozen = evaluate_frozen_fpm_ablation(
+            best_model,
+            val_tokens,
+            batch,
+            block_len,
+            val_steps,
+            *best_step,
+            val_mode.data_offset(*best_step, val_fixed_offset),
+            &train_config,
+            config.d_r,
+        );
+        best_frozen.print("best_frozen_fpm_ablation_summary");
+    }
+    let final_frozen = evaluate_frozen_fpm_ablation(
+        &model,
+        val_tokens,
+        batch,
+        block_len,
+        val_steps,
+        steps,
+        val_mode.data_offset(steps, val_fixed_offset),
+        &train_config,
+        config.d_r,
+    );
+    final_frozen.print("final_frozen_fpm_ablation_summary");
 }
 
-fn update_best_val(best: &mut Option<(usize, MetricAverages)>, step: usize, val: &MetricAverages) {
+fn update_best_val(
+    best: &mut Option<(usize, MetricAverages)>,
+    step: usize,
+    val: &MetricAverages,
+) -> bool {
     let is_better = best
         .as_ref()
         .map(|(_, current)| val.loss_post < current.loss_post)
@@ -327,6 +486,7 @@ fn update_best_val(best: &mut Option<(usize, MetricAverages)>, step: usize, val:
     if is_better {
         *best = Some((step, val.clone()));
     }
+    is_better
 }
 
 fn make_train_config(slot_count: usize, steps: usize) -> BlockTrainConfig {
@@ -339,7 +499,10 @@ fn make_train_config(slot_count: usize, steps: usize) -> BlockTrainConfig {
     train.use_memory = env_bool("AIDEEN_BLOCK_DEQ_MEMORY", true);
     train.use_fpm_memory = env_bool("AIDEEN_BLOCK_DEQ_FPM", true);
     train.value_mode = FastValueMode::TokenZDeltaHSlotSummary;
-    train.fpm_target_mode = FpmTargetMode::UtilityAlignedDelta;
+    train.fpm_target_mode = env::var("AIDEEN_BLOCK_DEQ_FPM_TARGET")
+        .ok()
+        .map(|v| FpmTargetMode::parse(&v))
+        .unwrap_or(FpmTargetMode::UtilityAlignedDelta);
     train.fpm_conditioning_mode = FpmConditioningMode::QueryTokenBlend;
     train.fpm_target_scale_mode = FpmTargetScaleMode::TokenState;
     train.pre_deq_input_context_mode = PreDeqInputContextMode::ResidualLearnedRelationEntity;
@@ -370,6 +533,10 @@ fn make_train_config(slot_count: usize, steps: usize) -> BlockTrainConfig {
     train.fpm_trainable_gate = env_bool("AIDEEN_BLOCK_DEQ_FPM_TRAINABLE_GATE", true);
     train.fpm_gate_lr = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_LR", 0.01);
     train.fpm_gate_gain = env_f32("AIDEEN_BLOCK_DEQ_FPM_GATE_GAIN", 100.0);
+    train.fpm_functional_gain_scale = env_f32("AIDEEN_BLOCK_DEQ_FPM_FUNCTIONAL_GAIN_SCALE", 0.02);
+    train.fpm_functional_bootstrap_steps =
+        env_usize("AIDEEN_BLOCK_DEQ_FPM_FUNCTIONAL_BOOTSTRAP_STEPS", 1000);
+    train.fpm_functional_mix = env_f32("AIDEEN_BLOCK_DEQ_FPM_FUNCTIONAL_MIX", 0.25);
     train.fpm_gate_reward_mode = env::var("AIDEEN_BLOCK_DEQ_FPM_GATE_REWARD_MODE")
         .ok()
         .map(|v| FpmGateRewardMode::from_str(&v))
@@ -383,7 +550,8 @@ fn evaluate(
     batch: usize,
     block_len: usize,
     steps: usize,
-    step_offset: usize,
+    checkpoint_step: usize,
+    data_offset: usize,
     train_config: &BlockTrainConfig,
     d_r: usize,
 ) -> MetricAverages {
@@ -403,18 +571,63 @@ fn evaluate(
     let mut h_curr = Tensor2::zeros(batch, d_r);
     let mut avg = MetricAverages::default();
     for i in 0..steps.max(1) {
-        let (inputs, targets) = make_next_token_batch(tokens, batch, block_len, step_offset + i, 0);
+        let (inputs, targets) = make_next_token_batch(tokens, batch, block_len, data_offset + i, 0);
         let out = eval_model.train_block_step_with_targets(
             &inputs,
             &targets,
             batch,
             block_len,
             &h_curr,
-            step_offset + i,
+            checkpoint_step + i,
             &eval_config,
         );
         h_curr = out.h_curr;
         avg.add(&out.metrics);
+    }
+    avg.scale()
+}
+
+fn evaluate_frozen_fpm_ablation(
+    model: &BlockDeqModel,
+    tokens: &[u32],
+    batch: usize,
+    block_len: usize,
+    steps: usize,
+    checkpoint_step: usize,
+    data_offset: usize,
+    train_config: &BlockTrainConfig,
+    d_r: usize,
+) -> FrozenFpmAblationAverages {
+    let mut on_model = model.clone();
+    let mut off_model = model.clone();
+    let mut h_on = Tensor2::zeros(batch, d_r);
+    let mut h_off = Tensor2::zeros(batch, d_r);
+    let mut avg = FrozenFpmAblationAverages::default();
+    for i in 0..steps.max(1) {
+        let (inputs, targets) = make_next_token_batch(tokens, batch, block_len, data_offset + i, 0);
+        let out_on = on_model.forward_block_with_train_config(
+            &inputs,
+            batch,
+            block_len,
+            &h_on,
+            checkpoint_step + i,
+            train_config,
+            true,
+        );
+        let out_off = off_model.forward_block_with_train_config(
+            &inputs,
+            batch,
+            block_len,
+            &h_off,
+            checkpoint_step + i,
+            train_config,
+            false,
+        );
+        let loss_on = block_cross_entropy_loss(&out_on.logits, &targets);
+        let loss_off = block_cross_entropy_loss(&out_off.logits, &targets);
+        avg.add(loss_on, loss_off, &out_on);
+        h_on = out_on.h_curr;
+        h_off = out_off.h_curr;
     }
     avg.scale()
 }
