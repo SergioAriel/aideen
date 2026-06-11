@@ -2300,6 +2300,7 @@ def main() -> None:
             "Use the explicit AIDEEN candidate path: --comm rwkv_token_mix "
             "--state-backend selective_kv --state-context-mode film "
             "--state-output-mode read_and_write --selective-kv-decay-mode logit_mod "
+            "--selective-kv-decay-min 0.10 --selective-kv-decay-max 0.95 "
             "--z-star-aux-weight 0.025."
         ),
     )
@@ -2463,11 +2464,23 @@ def main() -> None:
                 "--aideen conflicts with explicit z-star aux weight; "
                 "use --z-star-aux-weight 0.025"
             )
+        if was_passed("--selective-kv-decay-min") and args.selective_kv_decay_min != 0.10:
+            raise ValueError(
+                "--aideen conflicts with explicit selective-kv decay min; "
+                "use --selective-kv-decay-min 0.10"
+            )
+        if was_passed("--selective-kv-decay-max") and args.selective_kv_decay_max != 0.95:
+            raise ValueError(
+                "--aideen conflicts with explicit selective-kv decay max; "
+                "use --selective-kv-decay-max 0.95"
+            )
         args.comm = "rwkv_token_mix"
         args.state_backend = "selective_kv"
         args.state_context_mode = "film"
         args.state_output_mode = "read_and_write"
         args.selective_kv_decay_mode = "logit_mod"
+        args.selective_kv_decay_min = 0.10
+        args.selective_kv_decay_max = 0.95
         args.z_star_aux_weight = 0.025
         if not was_passed("--state-context-read-norm"):
             args.state_context_read_norm = "rms"

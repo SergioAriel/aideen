@@ -66,8 +66,11 @@ Modes:
 --state-context-mode film
 --state-output-mode read_and_write
 --selective-kv-decay-mode logit_mod
+--selective-kv-decay-min 0.10
+--selective-kv-decay-max 0.95
 --scan-impl chunked
 --scan-chunk-size 32
+--z-star-aux-weight 0.025
 --deq-beta 0.4
 --state-scale 0.05
 --batch-mode contiguous
@@ -317,5 +320,67 @@ z_star_aux_weight=0.025 avg:
 
 - `0.025` is now part of the explicit `--aideen` preset.
 - It is not a global default: the base command keeps `--z-star-aux-weight 0.0`.
-- Next validation: run longer 8000-step checks to make sure the reduced
-  readout dependence persists as training continues.
+- Longer 8000-step checks confirm that reduced readout dependence persists as
+  training continues.
+
+## Calibration: Selective-KV Decay Range
+
+Target failure:
+
+```text
+The persistent selective-KV backend learned many channels with near-zero decay.
+At 8000 steps, the previous AIDEEN range produced decay_low_frac ~= 0.37.
+```
+
+Structural rationale:
+
+The recurrent state is intended to preserve useful cross-block context. A large
+fraction of channels with decay `< 0.1` creates near-instant forgetting in those
+channels, while the remaining channels still carry large state/read magnitudes.
+The candidate range:
+
+```text
+--selective-kv-decay-min 0.10
+--selective-kv-decay-max 0.95
+```
+
+removes the near-zero retention branch and slightly limits extreme high-retention
+channels. This changes the retention invariant, not the readout amplitude.
+
+8000-step validation, seeds `0/1`, with the AIDEEN preset:
+
+```text
+previous preset avg:
+  eval_stateful_loss=1.6620
+  without_readout_loss=2.3073
+  readout_loss_gain=+0.6452
+  deq_residual=0.01105
+  recurrent_readout_delta_rms=0.7398
+  selective_kv_state_ratio_rms=4.0272
+  selective_kv_write_max=11.2293
+  selective_kv_decay_low_frac=0.3735
+  selective_kv_decay_high_frac=0.0923
+  selective_kv_k_state_max=13.8336
+
+decay range 0.10..0.95 avg:
+  eval_stateful_loss=1.6542
+  without_readout_loss=2.3036
+  readout_loss_gain=+0.6494
+  deq_residual=0.01094
+  recurrent_readout_delta_rms=0.7385
+  selective_kv_state_ratio_rms=3.9591
+  selective_kv_write_max=10.6471
+  selective_kv_decay_low_frac=0.0000
+  selective_kv_decay_high_frac=0.0642
+  selective_kv_k_state_max=11.8567
+```
+
+Classification:
+
+- The decay range change is a partial-cause improvement.
+- It improves validation loss, `state_ratio_rms`, `write_max`, `k_state_max`,
+  and removes near-zero decay channels.
+- It does not solve recurrent readout dependence: `readout_loss_gain` remains
+  around `+0.65`.
+- The change is now part of the explicit `--aideen` preset only. Global defaults
+  remain unchanged.
