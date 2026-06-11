@@ -384,3 +384,45 @@ Classification:
   around `+0.65`.
 - The change is now part of the explicit `--aideen` preset only. Global defaults
   remain unchanged.
+
+## Pending Calibration: Selective-KV Receptance
+
+Target failure:
+
+```text
+The recurrent readout gate remains very open in a substantial fraction of
+channels/tokens. At 8000 steps, receptance_high_frac is around 0.25..0.27 and
+receptance_very_high_frac is around 0.11..0.12.
+```
+
+Instrumentation and experimental controls:
+
+```text
+selective_kv_receptance_logit_mean
+selective_kv_receptance_logit_std
+selective_kv_receptance_logit_min
+selective_kv_receptance_logit_max
+--selective-kv-receptance-logit-scale <float>  # default 1.0
+--selective-kv-receptance-logit-bias <float>   # default 0.0
+```
+
+These controls act at the read-gate logit before the sigmoid. Defaults preserve
+the established behavior exactly. They are not part of the `--aideen` preset
+until validated.
+
+Validation target:
+
+```text
+receptance_high_frac lower
+receptance_very_high_frac lower
+state_ratio_rms stable or lower
+readout_loss_gain not worse
+eval_stateful_loss not worse
+without_readout_loss not worse
+```
+
+Anti-patch check:
+
+Do not accept a lower receptance fraction if it only suppresses the readout and
+hurts stateful validation or `without_readout_loss`. A valid calibration should
+reduce read-gate saturation while preserving useful recurrent readout.

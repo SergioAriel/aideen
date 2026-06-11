@@ -186,6 +186,8 @@ class CleanDEQConfig:
     selective_kv_decay_init: float = 2.0
     selective_kv_decay_min: float = 0.05
     selective_kv_decay_max: float = 0.98
+    selective_kv_receptance_logit_scale: float = 1.0
+    selective_kv_receptance_logit_bias: float = 0.0
     state_context_read_norm: str = "none"
     debug_finite_checks: bool = False
 
@@ -1143,10 +1145,17 @@ class SelectiveKVStateBackend(nn.Module):
         self.base_decay_logit = nn.Parameter(torch.full((d,), cfg.selective_kv_decay_init))
         self.decay_min = float(cfg.selective_kv_decay_min)
         self.decay_max = float(cfg.selective_kv_decay_max)
+        self.receptance_logit_scale = float(cfg.selective_kv_receptance_logit_scale)
+        self.receptance_logit_bias = float(cfg.selective_kv_receptance_logit_bias)
         if not 0.0 <= self.decay_min < self.decay_max <= 1.0:
             raise ValueError(
                 "AIDEEN decay range must satisfy "
                 f"0 <= min < max <= 1, got min={self.decay_min} max={self.decay_max}"
+            )
+        if self.receptance_logit_scale <= 0.0:
+            raise ValueError(
+                "selective_kv_receptance_logit_scale must be positive, "
+                f"got {self.receptance_logit_scale}"
             )
         if self.decay_mode == "logit_mod":
             nn.init.zeros_(self.decay_proj.weight)
@@ -1198,7 +1207,11 @@ class SelectiveKVStateBackend(nn.Module):
         else:
             k = torch.ones_like(xk)
         v = self.value(xv)
-        r = torch.sigmoid(self.receptance(xr))
+        receptance_logits = (
+            self.receptance(xr) * self.receptance_logit_scale
+            + self.receptance_logit_bias
+        )
+        r = torch.sigmoid(receptance_logits)
         decay_logits = self.base_decay_logit.to(dtype=z.dtype).view(1, 1, -1)
         if self.decay_mode == "current":
             base_decay = torch.sigmoid(decay_logits)
@@ -1277,6 +1290,10 @@ class SelectiveKVStateBackend(nn.Module):
             "selective_kv_receptance_std": tensor_std_float(r),
             "selective_kv_receptance_min": tensor_min_float(r),
             "selective_kv_receptance_max": tensor_max_float(r),
+            "selective_kv_receptance_logit_mean": tensor_mean_float(receptance_logits),
+            "selective_kv_receptance_logit_std": tensor_std_float(receptance_logits),
+            "selective_kv_receptance_logit_min": tensor_min_float(receptance_logits),
+            "selective_kv_receptance_logit_max": tensor_max_float(receptance_logits),
             "selective_kv_receptance_low_frac": tensor_mean_float((r < 0.05).float()),
             "selective_kv_receptance_high_frac": tensor_mean_float((r > 0.95).float()),
             "selective_kv_receptance_very_high_frac": tensor_mean_float((r > 0.99).float()),
@@ -2419,6 +2436,24 @@ def main() -> None:
         default=0.98,
     )
     parser.add_argument(
+        "--selective-kv-receptance-logit-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Experimental selective-KV read gate calibration. Multiplies the "
+            "receptance logits before sigmoid. Default 1.0 preserves baseline."
+        ),
+    )
+    parser.add_argument(
+        "--selective-kv-receptance-logit-bias",
+        type=float,
+        default=0.0,
+        help=(
+            "Experimental selective-KV read gate calibration. Adds a bias to "
+            "receptance logits before sigmoid. Default 0.0 preserves baseline."
+        ),
+    )
+    parser.add_argument(
         "--state-context-read-norm",
         choices=("none", "rms"),
         default="none",
@@ -2542,6 +2577,8 @@ def main() -> None:
         selective_kv_decay_init=args.selective_kv_decay_init,
         selective_kv_decay_min=args.selective_kv_decay_min,
         selective_kv_decay_max=args.selective_kv_decay_max,
+        selective_kv_receptance_logit_scale=args.selective_kv_receptance_logit_scale,
+        selective_kv_receptance_logit_bias=args.selective_kv_receptance_logit_bias,
         state_context_read_norm=args.state_context_read_norm,
         debug_finite_checks=args.debug_finite_checks,
     )
@@ -2597,6 +2634,8 @@ def main() -> None:
         f"selective_kv_decay_init={args.selective_kv_decay_init} "
         f"selective_kv_decay_min={args.selective_kv_decay_min} "
         f"selective_kv_decay_max={args.selective_kv_decay_max} "
+        f"selective_kv_receptance_logit_scale={args.selective_kv_receptance_logit_scale} "
+        f"selective_kv_receptance_logit_bias={args.selective_kv_receptance_logit_bias} "
         f"state_context_read_norm={args.state_context_read_norm} "
         f"z_star_aux_weight={args.z_star_aux_weight} "
         f"debug_finite_checks={int(args.debug_finite_checks)} "
@@ -2751,6 +2790,10 @@ def main() -> None:
                     f" selective_kv_receptance_std={stats['selective_kv_receptance_std']:.6f}"
                     f" selective_kv_receptance_min={stats['selective_kv_receptance_min']:.6f}"
                     f" selective_kv_receptance_max={stats['selective_kv_receptance_max']:.6f}"
+                    f" selective_kv_receptance_logit_mean={stats['selective_kv_receptance_logit_mean']:.6f}"
+                    f" selective_kv_receptance_logit_std={stats['selective_kv_receptance_logit_std']:.6f}"
+                    f" selective_kv_receptance_logit_min={stats['selective_kv_receptance_logit_min']:.6f}"
+                    f" selective_kv_receptance_logit_max={stats['selective_kv_receptance_logit_max']:.6f}"
                     f" selective_kv_receptance_low_frac={stats['selective_kv_receptance_low_frac']:.6f}"
                     f" selective_kv_receptance_high_frac={stats['selective_kv_receptance_high_frac']:.6f}"
                     f" selective_kv_receptance_very_high_frac={stats['selective_kv_receptance_very_high_frac']:.6f}"
