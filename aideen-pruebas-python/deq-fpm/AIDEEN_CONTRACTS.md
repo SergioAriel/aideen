@@ -227,3 +227,95 @@ Classification:
 Conclusion:
 
 The issue is not solved by adding a simple normalized causal retention scratchpad inside `--comm`. If intra-DEQ communication remains suspect, the next design should not be this simple retention form. It should either preserve the proven RWKV token-mix path while improving how `z_star` is trained/read, or introduce a stronger communication mechanism with a clearer causal invariant and direct acceptance on `without_readout_loss`.
+
+## Experimental: z_star Auxiliary Prediction Loss
+
+Target failure:
+
+```text
+z_star is not predictive enough before recurrent readout.
+```
+
+Mechanism:
+
+```text
+main_loss = CE(lm_head(final_norm(z_for_logits)), target)
+aux_loss  = CE(lm_head(final_norm(z_star)), target)
+loss      = main_loss + z_star_aux_weight * aux_loss
+```
+
+This adds direct training pressure on the DEQ fixed point itself. It does not
+change inference architecture, recurrent state semantics, or post-DEQ readout.
+
+The option is explicitly opt-in:
+
+```text
+--z-star-aux-weight <float>
+```
+
+Default:
+
+```text
+--z-star-aux-weight 0.0
+```
+
+Seed `0`, 2000-step calibration with the AIDEEN preset:
+
+```text
+baseline:
+  eval_stateful_loss=1.8550
+  without_readout_loss=3.0266
+  readout_loss_gain=+1.171573
+  deq_residual=0.008275
+  recurrent_readout_delta_rms=0.698280
+
+z_star_aux_weight=0.025:
+  eval_stateful_loss=1.8569
+  without_readout_loss=2.4261
+  readout_loss_gain=+0.569165
+  deq_residual=0.009799
+  recurrent_readout_delta_rms=0.641666
+
+z_star_aux_weight=0.05:
+  eval_stateful_loss=1.8607
+  without_readout_loss=2.3542
+  readout_loss_gain=+0.493491
+  deq_residual=0.011168
+  recurrent_readout_delta_rms=0.627230
+
+z_star_aux_weight=0.1:
+  eval_stateful_loss=1.8626
+  without_readout_loss=2.2982
+  readout_loss_gain=+0.435596
+  deq_residual=0.013365
+  recurrent_readout_delta_rms=0.614651
+```
+
+Classification:
+
+- `0.025` is the best current tradeoff: it roughly halves `readout_loss_gain`
+  with minimal impact on `eval_stateful_loss`.
+- Higher weights continue improving `z_star` autonomy but start degrading
+  stateful validation and fixed-point residual.
+- Four-seed validation at 4000 steps confirms the mechanism:
+
+```text
+baseline avg:
+  eval_stateful_loss=1.7449
+  without_readout_loss=3.1492
+  readout_loss_gain=+1.4043
+  deq_residual=0.00808
+  recurrent_readout_delta_rms=0.7419
+
+z_star_aux_weight=0.025 avg:
+  eval_stateful_loss=1.7419
+  without_readout_loss=2.3701
+  readout_loss_gain=+0.6282
+  deq_residual=0.00960
+  recurrent_readout_delta_rms=0.7022
+```
+
+- `0.025` is now part of the explicit `--aideen` preset.
+- It is not a global default: the base command keeps `--z-star-aux-weight 0.0`.
+- Next validation: run longer 8000-step checks to make sure the reduced
+  readout dependence persists as training continues.

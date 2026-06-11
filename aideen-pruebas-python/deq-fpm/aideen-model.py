@@ -605,7 +605,6 @@ class RWKVTimeMixCommunication(nn.Module):
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         return self.forward_block(z, state_in=None, return_state=False)
 
-
 class RWKVTokenMixCommunication(nn.Module):
     """
     RWKV-like communication-only token mixing.
@@ -2300,7 +2299,8 @@ def main() -> None:
         help=(
             "Use the explicit AIDEEN candidate path: --comm rwkv_token_mix "
             "--state-backend selective_kv --state-context-mode film "
-            "--state-output-mode read_and_write --selective-kv-decay-mode logit_mod."
+            "--state-output-mode read_and_write --selective-kv-decay-mode logit_mod "
+            "--z-star-aux-weight 0.025."
         ),
     )
     parser.add_argument(
@@ -2324,6 +2324,16 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3.0e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument(
+        "--z-star-aux-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional auxiliary CE loss from lm_head(final_norm(z_star)). "
+            "Use this to pressure the DEQ fixed point to be predictive before "
+            "the post-DEQ recurrent readout. Default 0 keeps baseline training."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=0)
 
     parser.add_argument("--log-every", type=int, default=50)
@@ -2448,11 +2458,17 @@ def main() -> None:
                 "--aideen conflicts with explicit selective-kv decay mode; "
                 "use --selective-kv-decay-mode logit_mod"
             )
+        if was_passed("--z-star-aux-weight") and args.z_star_aux_weight != 0.025:
+            raise ValueError(
+                "--aideen conflicts with explicit z-star aux weight; "
+                "use --z-star-aux-weight 0.025"
+            )
         args.comm = "rwkv_token_mix"
         args.state_backend = "selective_kv"
         args.state_context_mode = "film"
         args.state_output_mode = "read_and_write"
         args.selective_kv_decay_mode = "logit_mod"
+        args.z_star_aux_weight = 0.025
         if not was_passed("--state-context-read-norm"):
             args.state_context_read_norm = "rms"
         if not was_passed("--scan-impl"):
@@ -2569,6 +2585,7 @@ def main() -> None:
         f"selective_kv_decay_min={args.selective_kv_decay_min} "
         f"selective_kv_decay_max={args.selective_kv_decay_max} "
         f"state_context_read_norm={args.state_context_read_norm} "
+        f"z_star_aux_weight={args.z_star_aux_weight} "
         f"debug_finite_checks={int(args.debug_finite_checks)} "
         f"deq_warm_mode={args.deq_warm_mode} warm_shift={args.warm_shift} "
         f"sequence_stateful={int(stateful)} "
@@ -2624,11 +2641,27 @@ def main() -> None:
         assert_finite_tensor("train.logits", logits, args.debug_finite_checks)
         assert_finite_tensor("train.z_star", z_star, args.debug_finite_checks)
 
-        loss = F.cross_entropy(
+        main_loss = F.cross_entropy(
             logits.view(-1, cfg.vocab_size),
             y.reshape(-1),
         )
+        loss = main_loss
+        z_star_aux_loss = None
+        if args.z_star_aux_weight > 0.0:
+            z_star_logits = model.lm_head(model.final_norm(z_star))
+            z_star_aux_loss = F.cross_entropy(
+                z_star_logits.view(-1, cfg.vocab_size),
+                y.reshape(-1),
+            )
+            loss = main_loss + args.z_star_aux_weight * z_star_aux_loss
         assert_finite_tensor("train.loss", loss, args.debug_finite_checks)
+        if z_star_aux_loss is not None:
+            assert_finite_tensor("train.z_star_aux_loss", z_star_aux_loss, args.debug_finite_checks)
+            stats["z_star_aux_loss"] = float(z_star_aux_loss.detach().cpu())
+        else:
+            stats["z_star_aux_loss"] = 0.0
+        stats["main_loss"] = float(main_loss.detach().cpu())
+        stats["z_star_aux_weight"] = float(args.z_star_aux_weight)
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -2717,6 +2750,9 @@ def main() -> None:
             print(
                 f"step={step} "
                 f"loss={loss.item():.4f} ppl_proxy={ppl:.2f} "
+                f"main_loss={stats['main_loss']:.4f} "
+                f"z_star_aux_loss={stats['z_star_aux_loss']:.4f} "
+                f"z_star_aux_weight={stats['z_star_aux_weight']:.4f} "
                 f"avg_window_loss={avg:.4f} "
                 f"deq_abs={stats['deq_abs_lowest']:.6f} "
                 f"deq_rel={stats['deq_rel_lowest']:.6f} "
