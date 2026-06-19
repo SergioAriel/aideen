@@ -142,6 +142,8 @@ class AideenDefaultConfig:
     predictive_conv_kernel_size: int = 3
     state_scale: float = 0.05
     z_star_aux_weight: float = 0.025
+    core_kv_mode: str = "separate"
+    post_adapter_mode: str = "separate"
 
 
 @dataclass
@@ -584,7 +586,9 @@ class AideenDefaultCore(nn.Module):
         hidden = cfg.mlp_mult * d
         self.mlp = nn.Sequential(nn.Linear(d, hidden), nn.GELU(), nn.Linear(hidden, d))
         self.out_norm = RMSNorm(d)
-        self.core_kv_readout = CoreKVReadout(cfg)
+        if cfg.core_kv_mode not in ("separate", "disabled", "shared_comm"):
+            raise ValueError(f"unknown core_kv_mode={cfg.core_kv_mode}")
+        self.core_kv_readout = None if cfg.core_kv_mode == "disabled" else CoreKVReadout(cfg)
         kernel = max(1, int(cfg.predictive_conv_kernel_size))
         self.predictive_conv = nn.Conv1d(d, d, kernel_size=kernel, groups=d, bias=False)
         self.predictive_conv_scale_logit = nn.Parameter(torch.tensor(cfg.predictive_conv_scale_init))
@@ -598,6 +602,16 @@ class AideenDefaultCore(nn.Module):
         delta = torch.sigmoid(self.predictive_conv_scale_logit) * conv_out
         return h + delta, delta
 
+    def apply_core_kv_readout(self, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.cfg.core_kv_mode == "disabled":
+            return h, torch.zeros_like(h)
+        if self.cfg.core_kv_mode == "shared_comm":
+            out = self.communication(h)
+            return out, out - h
+        if self.core_kv_readout is None:
+            raise RuntimeError("core_kv_mode=separate requires core_kv_readout")
+        return self.core_kv_readout(h)
+
     def forward(self, z: torch.Tensor, x_b: torch.Tensor, *, state_context: Optional[torch.Tensor]) -> torch.Tensor:
         z_comm = self.communication(z)
         z_part = self.z_proj(self.norm_z(z_comm))
@@ -608,7 +622,7 @@ class AideenDefaultCore(nn.Module):
             z_gain = 1.0 + 0.1 * torch.tanh(z_mod)
             x_gain = 1.0 + 0.1 * torch.tanh(x_mod)
             h = z_gain * z_part + x_gain * x_part + 0.1 * torch.tanh(shift)
-        h, _ = self.core_kv_readout(h)
+        h, _ = self.apply_core_kv_readout(h)
         h, _ = self.apply_predictive_conv(h)
         candidate = self.out_norm(h + self.mlp(h))
         return (1.0 - self.deq_beta) * z + self.deq_beta * candidate
@@ -618,9 +632,15 @@ class AideenDefaultModel(nn.Module):
     def __init__(self, cfg: AideenDefaultConfig):
         super().__init__()
         self.cfg = cfg
+        if cfg.post_adapter_mode not in ("separate", "disabled", "shared_comm"):
+            raise ValueError(f"unknown post_adapter_mode={cfg.post_adapter_mode}")
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.deq_core = AideenDefaultCore(cfg)
-        self.post_deq_adapter = PredictiveKVPostDEQAdapter(cfg)
+        self.post_deq_adapter = (
+            PredictiveKVPostDEQAdapter(cfg)
+            if cfg.post_adapter_mode == "separate"
+            else None
+        )
         self.state_backend = SelectiveKVStateBackend(cfg)
         self.final_norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
@@ -701,8 +721,10 @@ class AideenDefaultModel(nn.Module):
         collect_stats: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[SequenceState], dict]:
         self.deq_core.communication.collect_stats = collect_stats
-        self.deq_core.core_kv_readout.collect_stats = collect_stats
-        self.post_deq_adapter.collect_stats = collect_stats
+        if self.deq_core.core_kv_readout is not None:
+            self.deq_core.core_kv_readout.collect_stats = collect_stats
+        if self.post_deq_adapter is not None:
+            self.post_deq_adapter.collect_stats = collect_stats
         self.state_backend.collect_stats = collect_stats
         x_b = self.embed(tokens_b)
         state_context_raw, state_context = self._state_context(
@@ -714,7 +736,14 @@ class AideenDefaultModel(nn.Module):
             scale=self.cfg.state_scale,
         )
         z_star, z0, deq_info = self.deq_solve(x_b=x_b, z_prev=z_prev, state_context=state_context)
-        z_readout_input = self.post_deq_adapter(z_star)
+        if self.cfg.post_adapter_mode == "disabled":
+            z_readout_input = z_star
+        elif self.cfg.post_adapter_mode == "shared_comm":
+            z_readout_input = self.deq_core.communication(z_star)
+        else:
+            if self.post_deq_adapter is None:
+                raise RuntimeError("post_adapter_mode=separate requires post_deq_adapter")
+            z_readout_input = self.post_deq_adapter(z_star)
         z_readout, state_out = self.state_backend(z_readout_input, state_in=state_in, return_state=return_state)
         logits = self.lm_head(self.final_norm(z_readout))
         if not collect_stats:
@@ -747,8 +776,24 @@ class AideenDefaultModel(nn.Module):
                 "state_prev_zn_rms": tensor_rms_float(state_out.prev_zn) if state_out is not None else 0.0,
                 "state_ratio_rms": tensor_rms_float(state_out.kv_state / state_out.k_state.abs().clamp_min(1.0e-6)) if state_out is not None else 0.0,
                 "state_enabled": float(state_out is not None),
+                "scan_count_deq_per_iter": 1.0 + float(self.cfg.core_kv_mode != "disabled"),
+                "scan_count_deq_total": float(self.cfg.deq_iters)
+                * (1.0 + float(self.cfg.core_kv_mode != "disabled")),
+                "scan_count_post_adapter": float(self.cfg.post_adapter_mode != "disabled"),
+                "scan_count_backend": 1.0,
+                "scan_count_train_forward_expected": (
+                    float(self.cfg.deq_iters)
+                    * (1.0 + float(self.cfg.core_kv_mode != "disabled"))
+                    + float(self.cfg.post_adapter_mode != "disabled")
+                    + 1.0
+                ),
             }
-            for module in (self.deq_core.communication, self.deq_core.core_kv_readout, self.post_deq_adapter, self.state_backend):
+            modules = [self.deq_core.communication, self.state_backend]
+            if self.deq_core.core_kv_readout is not None:
+                modules.append(self.deq_core.core_kv_readout)
+            if self.post_deq_adapter is not None:
+                modules.append(self.post_deq_adapter)
+            for module in modules:
                 stats.update(getattr(module, "last_stats", {}))
         return logits, z_star, state_out, stats
 
@@ -894,6 +939,28 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-steps", type=int, default=64)
     parser.add_argument("--eval-stateful", action="store_true")
+    parser.add_argument(
+        "--core-kv-mode",
+        choices=("separate", "disabled", "shared_comm"),
+        default="separate",
+        help=(
+            "Lab-only scan ablation. separate is the default core KV readout; "
+            "disabled removes the second intra-DEQ scan; shared_comm reuses "
+            "the intra-DEQ communication operator on h instead of a separate "
+            "core KV module."
+        ),
+    )
+    parser.add_argument(
+        "--post-adapter-mode",
+        choices=("separate", "disabled", "shared_comm"),
+        default="separate",
+        help=(
+            "Lab-only scan ablation. separate is the default predictive KV "
+            "post-DEQ adapter; disabled feeds z_star directly to the backend; "
+            "shared_comm applies the intra-DEQ communication operator to z_star "
+            "instead of a separate post adapter."
+        ),
+    )
     parser.add_argument("--generate-every", type=int, default=0)
     parser.add_argument("--generate-len", type=int, default=200)
     parser.add_argument("--prompt", default="The ")
@@ -908,7 +975,10 @@ def main() -> None:
     device = choose_device(args.device)
     all_tokens = load_byte_tokens(args.corpus)
     train_tokens, val_tokens = split_train_val(all_tokens, args.val_frac)
-    cfg = AideenDefaultConfig()
+    cfg = AideenDefaultConfig(
+        core_kv_mode=args.core_kv_mode,
+        post_adapter_mode=args.post_adapter_mode,
+    )
     model = AideenDefaultModel(cfg).to(device)
     with torch.no_grad():
         model(torch.zeros(1, 1, dtype=torch.long, device=device))
@@ -923,7 +993,9 @@ def main() -> None:
         f"batch={args.batch_size} seq_len={args.seq_len} batch_mode=contiguous stream_advance={args.seq_len} "
         f"d_model={cfg.d_model} deq_iters={cfg.deq_iters} deq_beta={cfg.deq_beta} deq_tol={cfg.deq_tol} "
         "comm=predictive_kv_mix state_backend=selective_kv state_context_mode=film "
-        "state_output_mode=read_and_write post_deq_input=adapter post_deq_adapter=predictive_kv "
+        f"state_output_mode=read_and_write post_deq_input=adapter "
+        f"post_deq_adapter=predictive_kv core_kv_mode={cfg.core_kv_mode} "
+        f"post_adapter_mode={cfg.post_adapter_mode} "
         f"scan_impl=chunked scan_chunk_size={cfg.scan_chunk_size} state_scale={cfg.state_scale} "
         f"z_star_aux_weight={cfg.z_star_aux_weight} selective_kv_decay_mode=logit_mod "
         f"selective_kv_decay_min={cfg.selective_kv_decay_min} selective_kv_decay_max={cfg.selective_kv_decay_max}"
@@ -974,6 +1046,8 @@ def main() -> None:
                 f"path_deq_comm_delta_rms={stats.get('path_deq_comm_delta_rms', 0.0):.6f} "
                 f"path_post_adapter_delta_rms={stats.get('path_post_adapter_delta_rms', 0.0):.6f} "
                 f"path_post_backend_delta_rms={stats.get('path_post_backend_delta_rms', 0.0):.6f} "
+                f"core_kv_mode={cfg.core_kv_mode} post_adapter_mode={cfg.post_adapter_mode} "
+                f"scan_count_expected={stats.get('scan_count_train_forward_expected', 0.0):.1f} "
                 f"top1={metrics['top1']:.4f} top5={metrics['top5']:.4f} top10={metrics['top10']:.4f} "
                 f"target_prob={metrics['target_prob']:.5f} tok_per_sec={tok_per_sec:.1f}"
             )
