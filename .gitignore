@@ -86,3 +86,6 @@ prepare_aideen_data.py
 
 # Local DEQ/Fenix experiment logs
 /aideen-pruebas-python/deq-fpm/runs_*/
+
+# Local corpora
+aideen-pruebas-python/deq-fpm/corpora/
