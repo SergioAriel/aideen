@@ -135,6 +135,7 @@ class AideenDefaultConfig:
     selective_kv_decay_init: float = 2.0
     selective_kv_decay_min: float = 0.10
     selective_kv_decay_max: float = 0.95
+    selective_kv_output_scale_init: float = -1.0
     stateless_kv_output_scale_init: float = -1.5
     core_kv_readout_scale_init: float = -0.25
     post_adapter_scale_init: float = -2.0
@@ -470,7 +471,7 @@ class SelectiveKVStateBackend(nn.Module):
         self.base_decay_logit = nn.Parameter(torch.full((d,), cfg.selective_kv_decay_init))
         self.decay_min = cfg.selective_kv_decay_min
         self.decay_max = cfg.selective_kv_decay_max
-        self.output_scale_logit = nn.Parameter(torch.tensor(-1.0))
+        self.output_scale_logit = nn.Parameter(torch.tensor(cfg.selective_kv_output_scale_init))
         self.scan_chunk_size = cfg.scan_chunk_size
         self.collect_stats = False
         self.last_stats = {}
@@ -961,6 +962,17 @@ def main() -> None:
             "instead of a separate post adapter."
         ),
     )
+    parser.add_argument(
+        "--backend-output-scale-init",
+        type=float,
+        default=-1.0,
+        help=(
+            "Lab-only backend readout calibration. Default -1.0 matches the "
+            "current selective_kv backend. Use with --post-adapter-mode disabled "
+            "to test whether the backend can read z_star directly without a "
+            "separate post-DEQ adapter."
+        ),
+    )
     parser.add_argument("--generate-every", type=int, default=0)
     parser.add_argument("--generate-len", type=int, default=200)
     parser.add_argument("--prompt", default="The ")
@@ -978,6 +990,7 @@ def main() -> None:
     cfg = AideenDefaultConfig(
         core_kv_mode=args.core_kv_mode,
         post_adapter_mode=args.post_adapter_mode,
+        selective_kv_output_scale_init=args.backend_output_scale_init,
     )
     model = AideenDefaultModel(cfg).to(device)
     with torch.no_grad():
@@ -997,6 +1010,7 @@ def main() -> None:
         f"post_deq_adapter=predictive_kv core_kv_mode={cfg.core_kv_mode} "
         f"post_adapter_mode={cfg.post_adapter_mode} "
         f"scan_impl=chunked scan_chunk_size={cfg.scan_chunk_size} state_scale={cfg.state_scale} "
+        f"backend_output_scale_init={cfg.selective_kv_output_scale_init} "
         f"z_star_aux_weight={cfg.z_star_aux_weight} selective_kv_decay_mode=logit_mod "
         f"selective_kv_decay_min={cfg.selective_kv_decay_min} selective_kv_decay_max={cfg.selective_kv_decay_max}"
     )
