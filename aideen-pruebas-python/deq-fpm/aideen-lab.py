@@ -145,6 +145,7 @@ class AideenDefaultConfig:
     z_star_aux_weight: float = 0.025
     core_kv_mode: str = "separate"
     post_adapter_mode: str = "separate"
+    backend_mode: str = "selective_kv"
 
 
 @dataclass
@@ -635,6 +636,8 @@ class AideenDefaultModel(nn.Module):
         self.cfg = cfg
         if cfg.post_adapter_mode not in ("separate", "disabled", "shared_comm"):
             raise ValueError(f"unknown post_adapter_mode={cfg.post_adapter_mode}")
+        if cfg.backend_mode not in ("selective_kv", "disabled"):
+            raise ValueError(f"unknown backend_mode={cfg.backend_mode}")
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.deq_core = AideenDefaultCore(cfg)
         self.post_deq_adapter = (
@@ -642,7 +645,11 @@ class AideenDefaultModel(nn.Module):
             if cfg.post_adapter_mode == "separate"
             else None
         )
-        self.state_backend = SelectiveKVStateBackend(cfg)
+        self.state_backend = (
+            SelectiveKVStateBackend(cfg)
+            if cfg.backend_mode == "selective_kv"
+            else None
+        )
         self.final_norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.embed.weight
@@ -726,7 +733,8 @@ class AideenDefaultModel(nn.Module):
             self.deq_core.core_kv_readout.collect_stats = collect_stats
         if self.post_deq_adapter is not None:
             self.post_deq_adapter.collect_stats = collect_stats
-        self.state_backend.collect_stats = collect_stats
+        if self.state_backend is not None:
+            self.state_backend.collect_stats = collect_stats
         x_b = self.embed(tokens_b)
         state_context_raw, state_context = self._state_context(
             state_in,
@@ -745,7 +753,15 @@ class AideenDefaultModel(nn.Module):
             if self.post_deq_adapter is None:
                 raise RuntimeError("post_adapter_mode=separate requires post_deq_adapter")
             z_readout_input = self.post_deq_adapter(z_star)
-        z_readout, state_out = self.state_backend(z_readout_input, state_in=state_in, return_state=return_state)
+        if self.state_backend is None:
+            z_readout = z_readout_input
+            state_out = None
+        else:
+            z_readout, state_out = self.state_backend(
+                z_readout_input,
+                state_in=state_in,
+                return_state=return_state,
+            )
         logits = self.lm_head(self.final_norm(z_readout))
         if not collect_stats:
             return logits, z_star, state_out, {}
@@ -781,15 +797,17 @@ class AideenDefaultModel(nn.Module):
                 "scan_count_deq_total": float(self.cfg.deq_iters)
                 * (1.0 + float(self.cfg.core_kv_mode != "disabled")),
                 "scan_count_post_adapter": float(self.cfg.post_adapter_mode != "disabled"),
-                "scan_count_backend": 1.0,
+                "scan_count_backend": float(self.state_backend is not None),
                 "scan_count_train_forward_expected": (
                     float(self.cfg.deq_iters)
                     * (1.0 + float(self.cfg.core_kv_mode != "disabled"))
                     + float(self.cfg.post_adapter_mode != "disabled")
-                    + 1.0
+                    + float(self.state_backend is not None)
                 ),
             }
-            modules = [self.deq_core.communication, self.state_backend]
+            modules = [self.deq_core.communication]
+            if self.state_backend is not None:
+                modules.append(self.state_backend)
             if self.deq_core.core_kv_readout is not None:
                 modules.append(self.deq_core.core_kv_readout)
             if self.post_deq_adapter is not None:
@@ -973,6 +991,16 @@ def main() -> None:
             "separate post-DEQ adapter."
         ),
     )
+    parser.add_argument(
+        "--backend-mode",
+        choices=("selective_kv", "disabled"),
+        default="selective_kv",
+        help=(
+            "Lab-only backend ablation. selective_kv is the current recurrent "
+            "read/write backend; disabled removes recurrent readout and state "
+            "export so logits are produced before memory reentry."
+        ),
+    )
     parser.add_argument("--generate-every", type=int, default=0)
     parser.add_argument("--generate-len", type=int, default=200)
     parser.add_argument("--prompt", default="The ")
@@ -991,6 +1019,7 @@ def main() -> None:
         core_kv_mode=args.core_kv_mode,
         post_adapter_mode=args.post_adapter_mode,
         selective_kv_output_scale_init=args.backend_output_scale_init,
+        backend_mode=args.backend_mode,
     )
     model = AideenDefaultModel(cfg).to(device)
     with torch.no_grad():
@@ -1005,10 +1034,11 @@ def main() -> None:
         f"device={device} params_total={params_total} params_trainable={params_trainable} "
         f"batch={args.batch_size} seq_len={args.seq_len} batch_mode=contiguous stream_advance={args.seq_len} "
         f"d_model={cfg.d_model} deq_iters={cfg.deq_iters} deq_beta={cfg.deq_beta} deq_tol={cfg.deq_tol} "
-        "comm=predictive_kv_mix state_backend=selective_kv state_context_mode=film "
+        f"comm=predictive_kv_mix state_backend={cfg.backend_mode} state_context_mode=film "
         f"state_output_mode=read_and_write post_deq_input=adapter "
         f"post_deq_adapter=predictive_kv core_kv_mode={cfg.core_kv_mode} "
         f"post_adapter_mode={cfg.post_adapter_mode} "
+        f"backend_mode={cfg.backend_mode} "
         f"scan_impl=chunked scan_chunk_size={cfg.scan_chunk_size} state_scale={cfg.state_scale} "
         f"backend_output_scale_init={cfg.selective_kv_output_scale_init} "
         f"z_star_aux_weight={cfg.z_star_aux_weight} selective_kv_decay_mode=logit_mod "
