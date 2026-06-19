@@ -19,11 +19,11 @@ except Exception:  # pragma: no cover - optional dependency fallback
 get_deq: Any = _get_deq
 
 AIDEEN_ARCHITECTURE_CONTRACT = (
-    "AIDEEN default contract: embed -> DEQ(predictive_kv_mix + state FiLM + "
-    "core_kv_readout) -> predictive_kv post adapter -> selective_kv read/write "
-    "backend -> lm_head. Persistent state is read as frozen context inside the "
-    "DEQ and updated only after z_star. This file intentionally contains no "
-    "architecture flags or experimental families; use a separate branch/worktree for ablations."
+    "AIDEEN lab DEQ-clean contract: embed -> DEQ(predictive_kv_mix + "
+    "core_kv_readout) -> lm_head. Backend memory and the post-DEQ adapter are "
+    "disabled by default in this lab phase so z_star/residual can be calibrated "
+    "without recurrent readout rescue. Re-enable them only for explicit "
+    "placement comparisons."
 )
 
 
@@ -144,8 +144,8 @@ class AideenDefaultConfig:
     state_scale: float = 0.05
     z_star_aux_weight: float = 0.025
     core_kv_mode: str = "separate"
-    post_adapter_mode: str = "separate"
-    backend_mode: str = "selective_kv"
+    post_adapter_mode: str = "disabled"
+    backend_mode: str = "disabled"
 
 
 @dataclass
@@ -972,10 +972,11 @@ def main() -> None:
     parser.add_argument(
         "--post-adapter-mode",
         choices=("separate", "disabled", "shared_comm"),
-        default="separate",
+        default="disabled",
         help=(
-            "Lab-only scan ablation. separate is the default predictive KV "
-            "post-DEQ adapter; disabled feeds z_star directly to the backend; "
+            "Lab-only scan ablation. disabled is the DEQ-clean lab default and "
+            "feeds z_star directly forward; separate restores the predictive KV "
+            "post-DEQ adapter; "
             "shared_comm applies the intra-DEQ communication operator to z_star "
             "instead of a separate post adapter."
         ),
@@ -994,11 +995,10 @@ def main() -> None:
     parser.add_argument(
         "--backend-mode",
         choices=("selective_kv", "disabled"),
-        default="selective_kv",
+        default="disabled",
         help=(
-            "Lab-only backend ablation. selective_kv is the current recurrent "
-            "read/write backend; disabled removes recurrent readout and state "
-            "export so logits are produced before memory reentry."
+            "Lab-only backend ablation. disabled is the DEQ-clean lab default; "
+            "selective_kv restores recurrent read/write backend memory."
         ),
     )
     parser.add_argument("--generate-every", type=int, default=0)
@@ -1035,8 +1035,9 @@ def main() -> None:
         f"batch={args.batch_size} seq_len={args.seq_len} batch_mode=contiguous stream_advance={args.seq_len} "
         f"d_model={cfg.d_model} deq_iters={cfg.deq_iters} deq_beta={cfg.deq_beta} deq_tol={cfg.deq_tol} "
         f"comm=predictive_kv_mix state_backend={cfg.backend_mode} state_context_mode=film "
-        f"state_output_mode=read_and_write post_deq_input=adapter "
-        f"post_deq_adapter=predictive_kv core_kv_mode={cfg.core_kv_mode} "
+        f"state_output_mode={'read_and_write' if cfg.backend_mode == 'selective_kv' else 'none'} "
+        f"post_deq_input={'adapter' if cfg.post_adapter_mode != 'disabled' else 'z_star'} "
+        f"post_deq_adapter={cfg.post_adapter_mode} core_kv_mode={cfg.core_kv_mode} "
         f"post_adapter_mode={cfg.post_adapter_mode} "
         f"backend_mode={cfg.backend_mode} "
         f"scan_impl=chunked scan_chunk_size={cfg.scan_chunk_size} state_scale={cfg.state_scale} "
