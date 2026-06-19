@@ -23,7 +23,7 @@ AIDEEN_ARCHITECTURE_CONTRACT = (
     "core_kv_readout) -> predictive_kv post adapter -> selective_kv read/write "
     "backend -> lm_head. Persistent state is read as frozen context inside the "
     "DEQ and updated only after z_star. This file intentionally contains no "
-    "architecture flags or experimental families; use aideen-model.py for ablations."
+    "architecture flags or experimental families; use a separate branch/worktree for ablations."
 )
 
 
