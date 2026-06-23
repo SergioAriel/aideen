@@ -32,10 +32,11 @@ class AideenConfig:
     d_model: int = 128
     deq_iters: int = 8
     deq_tol: float = 1.0e-4
-    deq_beta: float = 0.6
+    deq_beta: float = 0.7
     deq_f_solver: str = "fixed_point_iter"
     deq_b_solver: str = "fixed_point_iter"
     mlp_mult: int = 4
+    u_l2_weight: float = 0.0
     proposal_kernel_size: int = 3
     refine_kernel_size: int = 3
     refine_lambda_init: float = -1.0
@@ -517,11 +518,18 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--deq-beta", type=float, default=0.7)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-steps", type=int, default=64)
     parser.add_argument("--eval-stateful", action="store_true")
+    parser.add_argument(
+        "--u-l2-weight",
+        type=float,
+        default=0.0,
+        help="Experimental: softly penalize correction energy so u remains a correction, not the whole model.",
+    )
     parser.add_argument("--lr", type=float, default=3.0e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -531,7 +539,7 @@ def main() -> None:
     device = choose_device(args.device)
     all_tokens = load_byte_tokens(args.corpus)
     train_tokens, val_tokens = split_train_val(all_tokens, args.val_frac)
-    cfg = AideenConfig(d_model=args.d_model)
+    cfg = AideenConfig(d_model=args.d_model, deq_beta=args.deq_beta, u_l2_weight=args.u_l2_weight)
     model = AideenModel(cfg).to(device)
     with torch.no_grad():
         model(torch.zeros(1, 1, dtype=torch.long, device=device))
@@ -547,6 +555,7 @@ def main() -> None:
         f"deq_iters={cfg.deq_iters} deq_beta={cfg.deq_beta} deq_tol={cfg.deq_tol} "
         f"proposal=local_conv core=fixed_causal_kv_context core_h_combine=branch_norm "
         f"refine=scale_channel refine_scale_range={cfg.refine_scale_range} "
+        f"u_l2_weight={cfg.u_l2_weight} "
         "backend=disabled memory=disabled post_deq_adapter=disabled experimental_flags=none"
     )
     print(ARCHITECTURE_CONTRACT)
@@ -565,8 +574,10 @@ def main() -> None:
         main_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y.reshape(-1))
         proposal_loss = F.cross_entropy(proposal_logits.reshape(-1, proposal_logits.shape[-1]), y.reshape(-1))
         deq_train_gain = float((proposal_loss.detach() - main_loss.detach()).cpu())
+        u_l2_loss = u_star.float().pow(2).mean()
+        loss = main_loss + cfg.u_l2_weight * u_l2_loss
         opt.zero_grad(set_to_none=True)
-        main_loss.backward()
+        loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
         u_state = detach_state(u_star)
@@ -581,7 +592,8 @@ def main() -> None:
             print(
                 f"step={step} loss={float(main_loss.detach().cpu()):.4f} ppl_proxy={math.exp(min(float(main_loss.detach().cpu()), 20.0)):.2f} "
                 f"avg_window_loss={avg_window_loss:.4f} proposal_loss={float(proposal_loss.detach().cpu()):.4f} "
-                f"deq_train_gain={deq_train_gain:.6f} grad_norm={float(torch.as_tensor(grad_norm).detach().cpu()):.4f} "
+                f"deq_train_gain={deq_train_gain:.6f} u_l2_loss={float(u_l2_loss.detach().cpu()):.6f} "
+                f"total_loss={float(loss.detach().cpu()):.4f} grad_norm={float(torch.as_tensor(grad_norm).detach().cpu()):.4f} "
                 f"deq_abs={stats.get('deq_abs_lowest', float('nan')):.6f} deq_rel={stats.get('deq_rel_lowest', float('nan')):.6f} "
                 f"deq_nstep={stats.get('deq_nstep', float('nan')):.1f} deq_residual={stats.get('deq_residual_rms', float('nan')):.6f} "
                 f"proposal_rms={stats.get('proposal_rms', 0.0):.6f} u_star_rms={stats.get('u_star_rms', 0.0):.6f} "
