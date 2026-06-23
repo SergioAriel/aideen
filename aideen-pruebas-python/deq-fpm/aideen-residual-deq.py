@@ -43,6 +43,9 @@ class ResidualDEQConfig:
     refine_kernel_size: int = 3
     refine_lambda_init: float = -1.0
     refine_scale_init: float = -3.0
+    refine_scale_mode: str = "scale_channel"
+    dynamic_refine_scale: bool = False
+    dynamic_refine_scale_range: float = 0.25
     core_comm: str = "fixed_causal_kv_context"
     core_kv_scale_init: float = -1.5
     core_h_combine: str = "branch_norm"
@@ -154,6 +157,24 @@ def tensor_mean_float(x: torch.Tensor) -> float:
     if x.numel() == 0:
         return 0.0
     return float(x.detach().float().mean().cpu())
+
+
+def tensor_std_float(x: torch.Tensor) -> float:
+    if x.numel() <= 1:
+        return 0.0
+    return float(x.detach().float().std(unbiased=False).cpu())
+
+
+def tensor_min_float(x: torch.Tensor) -> float:
+    if x.numel() == 0:
+        return 0.0
+    return float(x.detach().float().min().cpu())
+
+
+def tensor_max_float(x: torch.Tensor) -> float:
+    if x.numel() == 0:
+        return 0.0
+    return float(x.detach().float().max().cpu())
 
 
 def tensor_cosine_mean_float(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -292,6 +313,7 @@ class ProposalNetwork(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xn = self.norm(x)
         local = causal_depthwise(self.conv, xn)
+        point = self.point(F.gelu(local))
         scan = torch.zeros_like(xn)
         if self.cfg.proposal_comm in ("scan_only", "local_plus_scan"):
             scan = self.scan_read(xn)
@@ -303,9 +325,9 @@ class ProposalNetwork(nn.Module):
         elif self.cfg.proposal_comm == "predictive_kv":
             h = xn + kv
         elif self.cfg.proposal_comm == "local_plus_predictive_kv":
-            h = xn + local + self.point(F.gelu(local)) + kv
+            h = xn + local + point + kv
         else:
-            h = xn + local + self.point(F.gelu(local)) + scan
+            h = xn + local + point + scan
         raw = self.mlp(h)
         proposal = self.out_norm(h + raw)
         self.last_stats = {
@@ -314,6 +336,8 @@ class ProposalNetwork(nn.Module):
             "proposal_scan_scale": tensor_mean_float(torch.sigmoid(self.scan_scale_logit)),
             "proposal_kv_rms": tensor_rms_float(kv),
             "proposal_kv_scale": tensor_mean_float(torch.sigmoid(self.kv_scale_logit)),
+            "proposal_point_rms": tensor_rms_float(point),
+            "proposal_h_rms": tensor_rms_float(h),
             "proposal_raw_delta_rms": tensor_rms_float(raw),
             "proposal_rms": tensor_rms_float(proposal),
         }
@@ -344,6 +368,18 @@ class ResidualCoordinateCore(nn.Module):
         self.refine_mlp = nn.Sequential(nn.Linear(d, hidden), nn.GELU(), nn.Linear(hidden, d))
         self.lambda_logit = nn.Parameter(torch.tensor(cfg.refine_lambda_init))
         self.scale_logit = nn.Parameter(torch.tensor(cfg.refine_scale_init))
+        self.dynamic_scale_proj = nn.Linear(d, d, bias=True)
+        self.dynamic_token_scale_proj = nn.Linear(d, 1, bias=True)
+        self.dynamic_channel_scale_proj = nn.Linear(d, d, bias=True)
+        self.dynamic_lambda_proj = nn.Linear(d, d, bias=True)
+        nn.init.zeros_(self.dynamic_scale_proj.weight)
+        nn.init.zeros_(self.dynamic_scale_proj.bias)
+        nn.init.zeros_(self.dynamic_token_scale_proj.weight)
+        nn.init.zeros_(self.dynamic_token_scale_proj.bias)
+        nn.init.zeros_(self.dynamic_channel_scale_proj.weight)
+        nn.init.zeros_(self.dynamic_channel_scale_proj.bias)
+        nn.init.zeros_(self.dynamic_lambda_proj.weight)
+        nn.init.zeros_(self.dynamic_lambda_proj.bias)
         if cfg.core_comm in (
             "core_kv",
             "fixed_causal_kv_context",
@@ -414,6 +450,11 @@ class ResidualCoordinateCore(nn.Module):
     def core_kv_read(self, h: torch.Tensor) -> torch.Tensor:
         return self.core_kv_read_from(h, h)
 
+    def bounded_factor(self, logits: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+        scale_range = max(0.0, float(self.cfg.dynamic_refine_scale_range))
+        factor = (1.0 - scale_range) + (2.0 * scale_range * torch.sigmoid(logits))
+        return factor.to(dtype=reference.dtype)
+
     def precompute_context(self, proposal: torch.Tensor, x: torch.Tensor) -> Optional[torch.Tensor]:
         if self.cfg.core_comm not in (
             "fixed_causal_kv_context",
@@ -474,8 +515,27 @@ class ResidualCoordinateCore(nn.Module):
         raw_rms = raw.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1.0e-6).to(dtype=raw.dtype)
         direction = raw / raw_rms
         lam = torch.sigmoid(self.lambda_logit)
-        scale = torch.sigmoid(self.scale_logit)
-        candidate_u = lam * u + scale * direction
+        base_scale = torch.sigmoid(self.scale_logit)
+        scale_factor = torch.ones_like(raw)
+        lambda_factor = torch.ones_like(raw)
+        mode = "scale_full" if self.cfg.dynamic_refine_scale and self.cfg.refine_scale_mode == "static" else self.cfg.refine_scale_mode
+        if mode == "scale_full":
+            scale_factor = self.bounded_factor(self.dynamic_scale_proj(h), raw)
+        elif mode == "scale_token":
+            scale_factor = self.bounded_factor(self.dynamic_token_scale_proj(h), raw).expand_as(raw)
+        elif mode == "scale_channel":
+            channel_logits = self.dynamic_channel_scale_proj(h.mean(dim=1, keepdim=True))
+            scale_factor = self.bounded_factor(channel_logits, raw).expand_as(raw)
+        elif mode == "lambda_full":
+            lambda_factor = self.bounded_factor(self.dynamic_lambda_proj(h), raw)
+        elif mode == "lambda_scale_full":
+            scale_factor = self.bounded_factor(self.dynamic_scale_proj(h), raw)
+            lambda_factor = self.bounded_factor(self.dynamic_lambda_proj(h), raw)
+        elif mode != "static":
+            raise ValueError(f"unknown refine_scale_mode={mode}")
+        scale = base_scale * scale_factor
+        lam_eff = lam * lambda_factor
+        candidate_u = lam_eff * u + scale * direction
         u_next = (1.0 - self.deq_beta) * u + self.deq_beta * candidate_u
         self.last_stats = {
             "u_rms": tensor_rms_float(u),
@@ -493,7 +553,18 @@ class ResidualCoordinateCore(nn.Module):
             "core_kv_scale": tensor_mean_float(torch.sigmoid(self.core_kv_scale_logit)) if self.core_kv_scale_logit is not None else 0.0,
             "refine_raw_rms": tensor_rms_float(raw),
             "refine_lambda": tensor_mean_float(lam),
+            "refine_lambda_effective": tensor_mean_float(lam_eff),
             "refine_scale": tensor_mean_float(scale),
+            "refine_base_scale": tensor_mean_float(base_scale),
+            "dynamic_refine_scale_active": 0.0 if mode == "static" else 1.0,
+            "dynamic_refine_scale_factor_mean": tensor_mean_float(scale_factor),
+            "dynamic_refine_scale_factor_std": tensor_std_float(scale_factor),
+            "dynamic_refine_scale_factor_min": tensor_min_float(scale_factor),
+            "dynamic_refine_scale_factor_max": tensor_max_float(scale_factor),
+            "dynamic_refine_lambda_factor_mean": tensor_mean_float(lambda_factor),
+            "dynamic_refine_lambda_factor_std": tensor_std_float(lambda_factor),
+            "dynamic_refine_lambda_factor_min": tensor_min_float(lambda_factor),
+            "dynamic_refine_lambda_factor_max": tensor_max_float(lambda_factor),
             "candidate_u_rms": tensor_rms_float(candidate_u),
             "u_step_rms": tensor_rms_float(u_next - u),
         }
@@ -727,6 +798,23 @@ def main() -> None:
     parser.add_argument("--proposal-kv-scale-init", type=float, default=-1.5)
     parser.add_argument("--refine-lambda-init", type=float, default=-1.0)
     parser.add_argument("--refine-scale-init", type=float, default=-3.0)
+    parser.add_argument(
+        "--refine-scale-mode",
+        choices=("static", "scale_full", "scale_token", "scale_channel", "lambda_full", "lambda_scale_full"),
+        default="scale_channel",
+        help="Correction modulation. scale_channel is the validated default; static is kept as a baseline ablation.",
+    )
+    parser.add_argument(
+        "--dynamic-refine-scale",
+        action="store_true",
+        help="Legacy alias for --refine-scale-mode scale_full.",
+    )
+    parser.add_argument(
+        "--dynamic-refine-scale-range",
+        type=float,
+        default=0.25,
+        help="Dynamic scale factor range. 0.25 gives factor in [0.75, 1.25] at extremes.",
+    )
     parser.add_argument("--core-comm", choices=("none", "core_kv", "fixed_causal_kv_context"), default="fixed_causal_kv_context")
     parser.add_argument("--core-kv-scale-init", type=float, default=-1.5)
     parser.add_argument(
@@ -767,6 +855,9 @@ def main() -> None:
         proposal_kv_scale_init=args.proposal_kv_scale_init,
         refine_lambda_init=args.refine_lambda_init,
         refine_scale_init=args.refine_scale_init,
+        refine_scale_mode=args.refine_scale_mode,
+        dynamic_refine_scale=args.dynamic_refine_scale,
+        dynamic_refine_scale_range=args.dynamic_refine_scale_range,
         core_comm=args.core_comm,
         core_kv_scale_init=args.core_kv_scale_init,
         core_h_combine=args.core_h_combine,
@@ -786,9 +877,12 @@ def main() -> None:
         f"device={device} params_total={params_total} params_trainable={params_trainable} "
         f"batch={args.batch_size} seq_len={args.seq_len} d_model={cfg.d_model} "
         f"deq_iters={cfg.deq_iters} deq_beta={cfg.deq_beta} deq_tol={cfg.deq_tol} "
-        f"proposal_comm={cfg.proposal_comm} proposal_scan_scale_init={cfg.proposal_scan_scale_init} "
+        f"proposal_comm={cfg.proposal_comm} "
+        f"proposal_scan_scale_init={cfg.proposal_scan_scale_init} "
         f"proposal_kv_scale_init={cfg.proposal_kv_scale_init} "
         f"refine_lambda_init={cfg.refine_lambda_init} refine_scale_init={cfg.refine_scale_init} "
+        f"refine_scale_mode={cfg.refine_scale_mode} "
+        f"dynamic_refine_scale={int(cfg.dynamic_refine_scale)} dynamic_refine_scale_range={cfg.dynamic_refine_scale_range} "
         f"core_comm={cfg.core_comm} core_kv_scale_init={cfg.core_kv_scale_init} core_h_combine={cfg.core_h_combine} "
         f"proposal_aux_weight={cfg.proposal_aux_weight} proposal_only={int(cfg.proposal_only)} "
         "backend=disabled memory=disabled post_deq_adapter=disabled"
@@ -838,6 +932,8 @@ def main() -> None:
                 f"proposal_scan_scale={stats.get('proposal_scan_scale', 0.0):.6f} "
                 f"proposal_kv_rms={stats.get('proposal_kv_rms', 0.0):.6f} "
                 f"proposal_kv_scale={stats.get('proposal_kv_scale', 0.0):.6f} "
+                f"proposal_point_rms={stats.get('proposal_point_rms', 0.0):.6f} "
+                f"proposal_h_rms={stats.get('proposal_h_rms', 0.0):.6f} "
                 f"proposal_raw_delta_rms={stats.get('proposal_raw_delta_rms', 0.0):.6f} "
                 f"u_local_rms={stats.get('u_local_rms', 0.0):.6f} "
                 f"h_u_branch_rms={stats.get('h_u_branch_rms', 0.0):.6f} "
@@ -856,7 +952,18 @@ def main() -> None:
                 f"core_context_px_base_rms={stats.get('core_context_px_base_rms', 0.0):.6f} "
                 f"core_context_rms={stats.get('core_context_rms', 0.0):.6f} "
                 f"refine_raw_rms={stats.get('refine_raw_rms', 0.0):.6f} "
-                f"refine_lambda={stats.get('refine_lambda', 0.0):.6f} refine_scale={stats.get('refine_scale', 0.0):.6f} "
+                f"refine_lambda={stats.get('refine_lambda', 0.0):.6f} "
+                f"refine_lambda_effective={stats.get('refine_lambda_effective', 0.0):.6f} "
+                f"refine_base_scale={stats.get('refine_base_scale', 0.0):.6f} refine_scale={stats.get('refine_scale', 0.0):.6f} "
+                f"dynamic_refine_scale_active={stats.get('dynamic_refine_scale_active', 0.0):.0f} "
+                f"dynamic_refine_scale_factor_mean={stats.get('dynamic_refine_scale_factor_mean', 0.0):.6f} "
+                f"dynamic_refine_scale_factor_std={stats.get('dynamic_refine_scale_factor_std', 0.0):.6f} "
+                f"dynamic_refine_scale_factor_min={stats.get('dynamic_refine_scale_factor_min', 0.0):.6f} "
+                f"dynamic_refine_scale_factor_max={stats.get('dynamic_refine_scale_factor_max', 0.0):.6f} "
+                f"dynamic_refine_lambda_factor_mean={stats.get('dynamic_refine_lambda_factor_mean', 0.0):.6f} "
+                f"dynamic_refine_lambda_factor_std={stats.get('dynamic_refine_lambda_factor_std', 0.0):.6f} "
+                f"dynamic_refine_lambda_factor_min={stats.get('dynamic_refine_lambda_factor_min', 0.0):.6f} "
+                f"dynamic_refine_lambda_factor_max={stats.get('dynamic_refine_lambda_factor_max', 0.0):.6f} "
                 f"candidate_u_rms={stats.get('candidate_u_rms', 0.0):.6f} u_step_rms={stats.get('u_step_rms', 0.0):.6f} "
                 f"top1={metrics['top1']:.4f} top5={metrics['top5']:.4f} top10={metrics['top10']:.4f} "
                 f"target_prob={metrics['target_prob']:.5f} tok_per_sec={tok_per_sec:.1f}"
