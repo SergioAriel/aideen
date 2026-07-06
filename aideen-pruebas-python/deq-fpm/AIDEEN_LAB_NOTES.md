@@ -171,3 +171,26 @@ functional_ms_mean ~= 21.4
 Important finding:
 
 Diagnostic tensor reductions with `.cpu()` were previously being computed inside repeated DEQ function evaluations. That synchronized MPS during the hot path. Metrics are now gated by `collect_stats` and collected only for logging/diagnostic passes.
+
+Second migration harness:
+
+```text
+bench_fpm_core_iteration.py
+```
+
+Purpose:
+
+- compare one full `ResidualCoordinateCore.forward(...)` iteration against a standalone functional implementation;
+- validate `u_next` and `memory_seq` exactly;
+- define the likely future fused-kernel boundary: memory scan + branch/refine update.
+
+Initial result:
+
+```text
+B=8, T=128, D=128, device=mps
+u_ok=1, seq_ok=1
+reference_ms_mean ~= 21.8
+functional_ms_mean ~= 19.7
+```
+
+Interpretation: one full core iteration costs roughly the same order as memory scan alone, so the recurrent memory scan is the dominant kernel target.
