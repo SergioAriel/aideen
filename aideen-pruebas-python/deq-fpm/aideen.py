@@ -221,6 +221,7 @@ class ProposalNetwork(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(d, hidden), nn.GELU(), nn.Linear(hidden, d))
         self.out_norm = RMSNorm(d)
         self.last_stats: dict[str, float] = {}
+        self.collect_stats = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xn = self.norm(x)
@@ -229,13 +230,16 @@ class ProposalNetwork(nn.Module):
         h = xn + local + point
         raw = self.mlp(h)
         proposal = self.out_norm(h + raw)
-        self.last_stats = {
-            "proposal_local_rms": tensor_rms_float(local),
-            "proposal_point_rms": tensor_rms_float(point),
-            "proposal_h_rms": tensor_rms_float(h),
-            "proposal_raw_delta_rms": tensor_rms_float(raw),
-            "proposal_rms": tensor_rms_float(proposal),
-        }
+        if self.collect_stats:
+            self.last_stats = {
+                "proposal_local_rms": tensor_rms_float(local),
+                "proposal_point_rms": tensor_rms_float(point),
+                "proposal_h_rms": tensor_rms_float(h),
+                "proposal_raw_delta_rms": tensor_rms_float(raw),
+                "proposal_rms": tensor_rms_float(proposal),
+            }
+        else:
+            self.last_stats = {}
         return proposal
 
 
@@ -273,6 +277,7 @@ class ResidualCoordinateCore(nn.Module):
         self.deq_beta = cfg.deq_beta
         self.last_stats: dict[str, float] = {}
         self.last_context_stats: dict[str, float] = {}
+        self.collect_stats = False
 
     @staticmethod
     def shift_right(x: torch.Tensor) -> torch.Tensor:
@@ -304,13 +309,16 @@ class ResidualCoordinateCore(nn.Module):
         x_base = self.x_proj(xn)
         px_base = p_base + x_base
         context = self.core_kv_read_from(px_base, px_base)
-        self.last_context_stats = {
-            "core_context_p_base_rms": tensor_rms_float(p_base),
-            "core_context_x_base_rms": tensor_rms_float(x_base),
-            "core_context_px_base_rms": tensor_rms_float(px_base),
-            "core_context_rms": tensor_rms_float(context),
-            "core_kv_scale": tensor_mean_float(torch.sigmoid(self.core_kv_scale_logit)),
-        }
+        if self.collect_stats:
+            self.last_context_stats = {
+                "core_context_p_base_rms": tensor_rms_float(p_base),
+                "core_context_x_base_rms": tensor_rms_float(x_base),
+                "core_context_px_base_rms": tensor_rms_float(px_base),
+                "core_context_rms": tensor_rms_float(context),
+                "core_kv_scale": tensor_mean_float(torch.sigmoid(self.core_kv_scale_logit)),
+            }
+        else:
+            self.last_context_stats = {}
         return context
 
     def forward(self, u: torch.Tensor, proposal: torch.Tensor, x: torch.Tensor, *, precomputed_context: torch.Tensor) -> torch.Tensor:
@@ -334,30 +342,33 @@ class ResidualCoordinateCore(nn.Module):
         scale = base_scale * scale_factor
         candidate_u = lam * u + scale * direction
         u_next = (1.0 - self.deq_beta) * u + self.deq_beta * candidate_u
-        self.last_stats = {
-            "u_rms": tensor_rms_float(u),
-            "u_local_rms": tensor_rms_float(u_local),
-            "h_u_branch_rms": tensor_rms_float(u_branch),
-            "h_p_branch_rms": tensor_rms_float(p_branch),
-            "h_x_branch_rms": tensor_rms_float(x_branch),
-            "h_combined_rms": tensor_rms_float(h),
-            "h_u_p_cosine": tensor_cosine_mean_float(u_branch, p_branch),
-            "h_u_x_cosine": tensor_cosine_mean_float(u_branch, x_branch),
-            "h_u_c_cosine": tensor_cosine_mean_float(u_branch, core_kv),
-            "h_p_x_cosine": tensor_cosine_mean_float(p_branch, x_branch),
-            "core_kv_rms": tensor_rms_float(core_kv),
-            "refine_raw_rms": tensor_rms_float(raw),
-            "refine_lambda": tensor_mean_float(lam),
-            "refine_base_scale": tensor_mean_float(base_scale),
-            "refine_scale": tensor_mean_float(scale),
-            "refine_scale_factor_mean": tensor_mean_float(scale_factor),
-            "refine_scale_factor_std": tensor_std_float(scale_factor),
-            "refine_scale_factor_min": tensor_min_float(scale_factor),
-            "refine_scale_factor_max": tensor_max_float(scale_factor),
-            "candidate_u_rms": tensor_rms_float(candidate_u),
-            "u_step_rms": tensor_rms_float(u_next - u),
-        }
-        self.last_stats.update(self.last_context_stats)
+        if self.collect_stats:
+            self.last_stats = {
+                "u_rms": tensor_rms_float(u),
+                "u_local_rms": tensor_rms_float(u_local),
+                "h_u_branch_rms": tensor_rms_float(u_branch),
+                "h_p_branch_rms": tensor_rms_float(p_branch),
+                "h_x_branch_rms": tensor_rms_float(x_branch),
+                "h_combined_rms": tensor_rms_float(h),
+                "h_u_p_cosine": tensor_cosine_mean_float(u_branch, p_branch),
+                "h_u_x_cosine": tensor_cosine_mean_float(u_branch, x_branch),
+                "h_u_c_cosine": tensor_cosine_mean_float(u_branch, core_kv),
+                "h_p_x_cosine": tensor_cosine_mean_float(p_branch, x_branch),
+                "core_kv_rms": tensor_rms_float(core_kv),
+                "refine_raw_rms": tensor_rms_float(raw),
+                "refine_lambda": tensor_mean_float(lam),
+                "refine_base_scale": tensor_mean_float(base_scale),
+                "refine_scale": tensor_mean_float(scale),
+                "refine_scale_factor_mean": tensor_mean_float(scale_factor),
+                "refine_scale_factor_std": tensor_std_float(scale_factor),
+                "refine_scale_factor_min": tensor_min_float(scale_factor),
+                "refine_scale_factor_max": tensor_max_float(scale_factor),
+                "candidate_u_rms": tensor_rms_float(candidate_u),
+                "u_step_rms": tensor_rms_float(u_next - u),
+            }
+            self.last_stats.update(self.last_context_stats)
+        else:
+            self.last_stats = {}
         return u_next
 
 
@@ -383,10 +394,13 @@ class AideenModel(nn.Module):
 
     def forward(self, tokens_b: torch.Tensor, *, u_prev: Optional[torch.Tensor] = None, collect_stats: bool = False):
         x = self.embedding(tokens_b)
+        self.proposal.collect_stats = collect_stats
         proposal = self.proposal(x)
         proposal_logits = self.lm_head(self.final_norm(proposal))
         z0 = torch.zeros_like(proposal) if u_prev is None else u_prev.detach()
+        self.core.collect_stats = collect_stats
         context = self.core.precompute_context(proposal, x)
+        self.core.collect_stats = False
 
         def fixed_point_fn(u: torch.Tensor) -> torch.Tensor:
             return self.core(u, proposal, x, precomputed_context=context)
@@ -401,8 +415,10 @@ class AideenModel(nn.Module):
         logits = self.lm_head(self.final_norm(z_star))
         stats: dict[str, float] = {}
         if collect_stats:
+            self.core.collect_stats = True
             with torch.no_grad():
                 next_u = fixed_point_fn(u_star.detach())
+            self.core.collect_stats = False
             stats = {
                 "deq_abs_lowest": float(torch.as_tensor(info.get("abs_lowest", torch.tensor(float("nan")))).detach().float().mean().cpu()),
                 "deq_rel_lowest": float(torch.as_tensor(info.get("rel_lowest", torch.tensor(float("nan")))).detach().float().mean().cpu()),

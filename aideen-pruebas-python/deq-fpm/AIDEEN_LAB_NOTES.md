@@ -139,3 +139,35 @@ NanoGPT comparison at 16000 shows FPM is much stronger per parameter in this set
 - Do not add new memory families unless a concrete failure mode appears.
 - Do not promote FPM into `aideen.py` until the team explicitly decides the memory checkpoint should become the global default.
 - Future speed work should target the memory scan / DEQ loop with fused or specialized kernels after architecture stabilizes.
+
+---
+
+## Kernel Migration Pre-Step
+
+Before writing Rust/WGSL kernels, the first invariant is isolated in:
+
+```text
+bench_fpm_memory_scan.py
+```
+
+Purpose:
+
+- load `aideen-memory-deq.py` dynamically;
+- generate deterministic tensors;
+- compare current `ResidualCoordinateCore.memory_scan(...)` against a standalone functional implementation;
+- report max/RMS difference and timing.
+
+This script is not a new architecture. It is the equivalence harness for future kernel work.
+
+Initial result after removing hot-path diagnostics from `f_theta`:
+
+```text
+B=8, T=128, D=128, device=mps
+read_ok=1, seq_ok=1
+reference_ms_mean ~= 21.1
+functional_ms_mean ~= 21.4
+```
+
+Important finding:
+
+Diagnostic tensor reductions with `.cpu()` were previously being computed inside repeated DEQ function evaluations. That synchronized MPS during the hot path. Metrics are now gated by `collect_stats` and collected only for logging/diagnostic passes.
