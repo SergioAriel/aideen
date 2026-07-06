@@ -36,7 +36,7 @@ class AideenConfig:
     deq_f_solver: str = "fixed_point_iter"
     deq_b_solver: str = "fixed_point_iter"
     mlp_mult: int = 4
-    u_l2_weight: float = 0.0
+    u_l2_weight: float = 0.03
     proposal_kernel_size: int = 3
     refine_kernel_size: int = 3
     refine_lambda_init: float = -1.0
@@ -647,8 +647,8 @@ def main() -> None:
     parser.add_argument(
         "--u-l2-weight",
         type=float,
-        default=0.0,
-        help="Experimental: softly penalize correction energy so u remains a correction, not the whole model.",
+        default=0.03,
+        help="Validated FPM default: softly penalize correction energy so u remains a correction, not the whole model.",
     )
     parser.add_argument("--lr", type=float, default=3.0e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
@@ -694,7 +694,7 @@ def main() -> None:
         f"memory=joint_deq_state memory_scale={cfg.memory_scale} "
         f"memory_decay_min={cfg.memory_decay_min} memory_decay_max={cfg.memory_decay_max} "
         f"memory_read_gate_init={cfg.memory_read_gate_init} memory_write_scale_init={cfg.memory_write_scale_init} "
-        "backend=disabled post_deq_adapter=disabled experimental_flags=memory_deq_joint"
+        "architecture=fpm_joint_memory output_path=z_star_to_lm_head experimental_flags=none"
     )
     print(ARCHITECTURE_CONTRACT)
 

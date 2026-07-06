@@ -2,34 +2,33 @@
 
 ## Abstract
 
-AIDEEN is an experimental byte-level language model built around a residual-coordinate Deep Equilibrium Model (DEQ). Instead of stacking many explicit layers, AIDEEN computes a proposal representation and then solves for a correction through a fixed-point operator. The current Fixed Point Memory (FPM) experiment extends that operator so memory is no longer an external post-DEQ cache or readout. Memory becomes part of the equilibrium computation itself.
+AIDEEN is an experimental byte-level language model built around a residual-coordinate Deep Equilibrium Model (DEQ). Instead of stacking many explicit layers, AIDEEN computes a proposal representation and solves for a correction through a fixed-point operator. Fixed Point Memory (FPM) extends that operator so memory is not an external post-DEQ rescue path: the recurrent memory trajectory participates in the fixed-point computation itself.
 
-The present implementation is not the final architecture. It is a validated research checkpoint that clarifies the intended meaning of Fixed Point Memory:
+Current checkpoint:
 
-> Fixed Point Memory is a recurrent selective memory whose read/write trajectory participates in the fixed-point function, and whose persistent state is exported from the converged equilibrium.
+```text
+embed -> proposal P(x) -> fixed causal KV context C(P,x) -> DEQ over joint state [u, m_seq]
+z* = P + u*
+M_next = last(m_seq*)
+```
 
-This document explains the current system, how the memory works, why it is called Fixed Point Memory, and what must still be validated.
+This document describes the current validated checkpoint, not a final production architecture.
 
 ---
 
 ## 1. Motivation
 
-AIDEEN is built around the idea that a language model can be organized as a
-fixed-point computation rather than as a stack of explicit transformer blocks.
-The model first constructs a proposal representation, then solves for a
-correction that should make the final representation both predictive and stable
-under repeated application of the same operator.
+AIDEEN is organized around a fixed-point computation rather than a stack of explicit transformer blocks. The model first constructs a proposal representation, then solves for a correction that should make the final representation both predictive and stable under repeated application of the same operator.
 
-The memory mechanism must satisfy a stricter contract than a conventional
-post-processing cache:
+The memory mechanism must satisfy a stricter contract than a conventional post-processing cache:
 
 - it must influence the representation being solved by the DEQ;
 - it must remain causal;
 - it must be token-differentiated, not a single global bias;
-- it must preserve a compact persistent state across blocks;
-- it must avoid turning into a second unrelated readout path after the DEQ.
+- it must preserve compact persistent state across blocks;
+- it must avoid becoming a second unrelated readout path after the DEQ.
 
-The central design principle is:
+Core principle:
 
 ```text
 Weak direction:
@@ -39,67 +38,59 @@ FPM direction:
     memory participates in f_theta -> DEQ solves with memory -> z* is formed with memory
 ```
 
-This is why the current experiment moved memory into the fixed-point function rather than keeping it as an external backend.
-
 ---
 
-## 2. Current AIDEEN Baseline Without Memory
+## 2. Clean No-Memory Baseline
 
-The clean baseline lives in:
+The clean no-memory baseline lives in:
 
 ```text
 /Users/sergiosolis/Programacion/AIDEEN-deq-only/aideen-pruebas-python/deq-fpm/aideen.py
 ```
 
-Its architecture contract is:
+Architecture contract:
 
 ```text
 embed -> proposal P(x) -> fixed causal KV context C(P,x) ->
 DEQ over correction u where z = P(x) + u -> lm_head
 ```
 
-### 2.1 Proposal
-
-The proposal network produces a first predictive representation:
+### Proposal
 
 ```text
 P = Proposal(x)
 ```
 
-It uses local causal convolution, point projection, MLP, and RMSNorm. It is intended to be a decent initial representation, not the whole model.
+The proposal network creates the first predictive representation. It is intentionally not the whole model.
 
-### 2.2 Fixed causal context
-
-A causal KV-style read is computed once from proposal/input geometry:
+### Fixed causal context
 
 ```text
 C = CoreKV(P, x)
 ```
 
-This is not recurrent memory. It is per-block causal context.
+This is per-block causal context. It is not recurrent memory.
 
-### 2.3 Residual-coordinate DEQ
-
-The DEQ solves for a correction `u`:
+### Residual-coordinate DEQ
 
 ```text
 u* = fixed_point(F_u(u; P, C, x))
 z* = P + u*
 ```
 
-This framing was important because it made the DEQ stable: the solver refines a bounded correction instead of trying to synthesize the entire hidden state from scratch.
+This framing stabilizes the DEQ because the solver refines a bounded correction instead of synthesizing the entire hidden state from scratch.
 
 ---
 
-## 3. Fixed Point Memory Experiment
+## 3. FPM Implementation
 
-The FPM experiment lives in:
+The FPM checkpoint lives in:
 
 ```text
 /Users/sergiosolis/Programacion/AIDEEN-deq-only/aideen-pruebas-python/deq-fpm/aideen-memory-deq.py
 ```
 
-Its architecture contract is:
+Architecture contract:
 
 ```text
 embed -> proposal P(x) -> fixed causal KV context C(P,x) ->
@@ -108,9 +99,9 @@ DEQ over joint state [u, m_seq]
 
 The memory trajectory is computed inside `f_theta` from:
 
-- current correction iterate `u_i`,
-- proposal `P`,
-- fixed causal context `C`,
+- current correction iterate `u_i`;
+- proposal `P`;
+- fixed causal context `C`;
 - previous persistent memory boundary `M_prev`.
 
 At convergence:
@@ -124,29 +115,27 @@ M_next = last(m_seq*)
 
 ## 4. Equations
 
-### 4.1 External boundary state
+### External Boundary State
 
-At the beginning of a block, the model receives a persistent memory boundary:
+At the beginning of a block, the model receives:
 
 ```text
 M_prev in R^{B x D}
 ```
 
-If no previous memory exists, it starts at zero.
+If no previous memory exists, it starts at zero. This boundary is fixed during the solve. The per-token memory trajectory is regenerated inside the fixed-point operator from the current `u`.
 
-This boundary is fixed during the solve. The changing memory trajectory is generated inside the fixed-point operator from the current `u`.
+### Memory Source
 
-### 4.2 Memory source
-
-For each DEQ iteration, the memory source is:
+For each DEQ iteration:
 
 ```text
 source_t = RMSNorm(P_t + u_t) + RMSNorm(C_t)
 ```
 
-This is deliberate. Memory is not written from raw embeddings alone and not from a post-DEQ representation. It is written from the representation currently being refined by the DEQ, plus the fixed causal context.
+Memory is written from the representation currently being refined by the DEQ plus fixed causal context. It is not written from a post-DEQ backend.
 
-### 4.3 Selective write and retention
+### Selective Write And Retention
 
 For each token `t`:
 
@@ -163,24 +152,13 @@ The recurrent memory state evolves causally:
 m_t = decay_t * m_{t-1} + write_scale * key_t * value_t
 ```
 
-Then each token reads:
+Each token reads:
 
 ```text
 read_t = memory_scale * gate_t * W_out(RMSNorm(m_t))
 ```
 
-This gives the memory four important mechanisms:
-
-| Component | Role |
-|---|---|
-| `key_t` | how much / where to write |
-| `value_t` | what content to write |
-| `decay_t` | how much previous memory to retain |
-| `gate_t` | receptance/read permission for current token |
-
-### 4.4 Fixed-point update
-
-The residual-coordinate DEQ update becomes:
+### Fixed-Point Update
 
 ```text
 h_t = branch_norm(u_branch, p_branch, x_branch, C)
@@ -193,11 +171,6 @@ The joint DEQ state is:
 
 ```text
 joint = concat(u, m_seq)
-```
-
-The solver applies:
-
-```text
 joint_next = concat(u_next, memory_seq_next)
 ```
 
@@ -205,15 +178,15 @@ joint_next = concat(u_next, memory_seq_next)
 
 ## 5. Why This Is Fixed Point Memory
 
-The current implementation qualifies as Fixed Point Memory because:
+FPM is not a cache bolted after prediction. It qualifies as fixed-point memory because:
 
-1. Memory is inside `f_theta`.
-2. Memory read affects the next DEQ correction `u_next`.
-3. The memory trajectory is recomputed from the current DEQ iterate.
-4. The exported persistent memory comes from the converged memory trajectory.
-5. There is no post-DEQ rescue backend.
+1. memory is inside `f_theta`;
+2. memory read affects the next DEQ correction `u_next`;
+3. the memory trajectory is recomputed from the current DEQ iterate;
+4. persistent memory is exported from the converged memory trajectory;
+5. there is no post-DEQ rescue backend.
 
-The structure is:
+Flow:
 
 ```text
 M_prev
@@ -227,41 +200,35 @@ M_prev
   -> M_next = last(m_seq*)
 ```
 
-This is different from a cache. A cache stores external traces. FPM participates in the equilibrium function.
-
 ---
 
 ## 6. What The Memory Stores
 
-The memory stores a compressed recurrent state:
+The persistent memory is compressed:
 
 ```text
 M in R^{B x D}
 ```
 
-It does not store all previous tokens. It stores the result of a selective causal recurrence over the current block, initialized from the previous block memory.
-
-Semantically, it stores:
-
-```text
-selective historical correction-context derived from P + u and C
-```
-
-More concretely, it stores a filtered mixture of per-token write vectors:
+It does not store all previous tokens. It stores a selective causal recurrence over the current block, initialized from the previous block boundary:
 
 ```text
 M_next ~= selective_sum_t(decay, key_t * value_t)
 ```
 
-Because `source_t` includes `P + u_t`, the memory is tied to the current representation geometry, not an unrelated external feature space.
+Semantically:
+
+```text
+selective historical correction-context derived from P + u and C
+```
+
+Because `source_t` includes `P + u_t`, the memory is tied to AIDEEN's current representation geometry.
 
 ---
 
 ## 7. Is It Long-Term Memory?
 
 Yes, but compressed.
-
-The persistent state carries across blocks:
 
 ```text
 block 1: M_0 -> M_1
@@ -270,19 +237,17 @@ block 3: M_2 -> M_3
 ...
 ```
 
-So it can preserve information indefinitely in principle. But it is not a full KV-cache over all past tokens. It is O(1) per stream:
+The state can persist indefinitely in principle, but it is not exact recall. It is O(1) per stream:
 
 ```text
 memory cost = B x D
 ```
 
-This means it trades exact recall for recurrent compression.
+This trades exact retrieval for recurrent compression.
 
 ---
 
 ## 8. Relationship To RWKV And Mamba
-
-The memory borrows concepts from recurrent selective sequence models:
 
 | Idea | RWKV/Mamba-like? | Current FPM |
 |---|---:|---|
@@ -294,7 +259,7 @@ The memory borrows concepts from recurrent selective sequence models:
 | scan over sequence | yes | yes, currently Python loop |
 | fixed-point solve | no | yes |
 
-The main difference:
+Main difference:
 
 ```text
 RWKV/Mamba advance state once per token.
@@ -305,17 +270,15 @@ AIDEEN-FPM solves a fixed point where memory read participates in the equilibriu
 
 ## 9. Relationship To DEQ Literature
 
-The closest literature anchor is the original Deep Equilibrium Model idea: a sequence model is represented as the fixed point of a single repeated nonlinear block.
+The closest anchor is the original DEQ idea: a sequence model can be represented as the fixed point of a repeated nonlinear block. AIDEEN-FPM follows that spirit by placing memory inside the implicit layer rather than after it.
 
-AIDEEN-FPM follows that spirit by putting the memory read inside the repeated block rather than after it.
-
-However, the exact AIDEEN-FPM mechanism is not a standard published module with this name. It is a research design that combines:
+The exact mechanism is not a standard published module under this name. It combines:
 
 - residual-coordinate DEQ;
 - causal recurrent selective memory;
 - fixed-point solving over correction plus memory trajectory.
 
-The important conceptual alignment is:
+Important alignment:
 
 ```text
 memory is part of the implicit layer, not an external post-processing step.
@@ -323,7 +286,7 @@ memory is part of the implicit layer, not an external post-processing step.
 
 ---
 
-## 10. Important Implementation Detail: Controlled Joint State
+## 10. Controlled Joint State
 
 The current joint state is:
 
@@ -331,9 +294,7 @@ The current joint state is:
 joint = [u, m_seq]
 ```
 
-But the implementation intentionally recomputes `m_seq` from `u` and `M_prev` instead of using the previous `m_seq` input as a free independent variable.
-
-In code shape:
+But `m_seq` is intentionally regenerated from `u` and `M_prev`, instead of treated as a free independent solver variable:
 
 ```python
 u, _memory_seq = joint.chunk(2, dim=-1)
@@ -341,24 +302,47 @@ u_next, memory_seq_next = core(u, proposal, x, context, memory_boundary)
 return cat([u_next, memory_seq_next])
 ```
 
-This means the mathematical structure is closer to:
+Mathematically this is closer to:
 
 ```text
 u* = F_u(u*, G(u*, P, C, M_prev), P, C)
 m* = G(u*, P, C, M_prev)
 ```
 
-rather than a fully unconstrained coupled system:
+rather than:
 
 ```text
 u*, m* = F(u*, m*, P, C, M_prev)
 ```
 
-This is intentional for now. It reduces the risk that memory becomes a second unstable hidden solver while still allowing memory to participate in the equilibrium.
+This is a stability choice, not an accident.
 
 ---
 
-## 11. Validation Snapshot
+## 11. Current Default Checkpoint
+
+`aideen-memory-deq.py` defaults are now the validated FPM checkpoint:
+
+```text
+steps default            = 2000
+batch_size default       = 8
+seq_len default          = 128
+d_model default          = 128
+deq_iters                = 8
+deq_beta                 = 0.7
+memory_scale             = 0.08
+memory_decay_min         = 0.10
+memory_decay_max         = 0.95
+memory_read_gate_init    = -1.0
+memory_write_scale_init  = -3.0
+u_l2_weight              = 0.03
+```
+
+`u_l2_weight=0.03` is part of the checkpoint because it keeps `u` in the role of correction rather than allowing it to dominate `P` during longer runs.
+
+---
+
+## 12. Validation Snapshot
 
 Corpus:
 
@@ -366,77 +350,82 @@ Corpus:
 corpora/corpus_fineweb_edu_50mb.txt
 ```
 
-Configuration:
+Common run shape:
 
 ```text
-steps=8000
 batch_size=8
 seq_len=128
 d_model=128
 deq_iters=8
-seed=0
+deq_beta=0.7
+memory_scale=0.08
+u_l2_weight=0.03
 ```
 
-Comparison:
+### 12.1 FPM Versus No-Memory At 16000 Steps
 
-| run | eval_stateful | eval_random | deq_residual | target_prob | TPS |
-|---|---:|---:|---:|---:|---:|
-| no_memory | 1.6077 | 1.6407 | 0.003196 | 0.41595 | 4664 |
-| u_cache | 1.6018 | 1.6427 | 0.003085 | 0.41295 | 4476 |
-| selective_u_kv | 1.6082 | 1.6722 | 0.003234 | 0.41684 | 4315 |
-| memory_deq_joint | 1.5878 | 1.5983 | 0.001980 | 0.42444 | 2658 |
-
-Internal memory signals at 8000:
-
-```text
-memory_read_rms        = 0.056167
-memory_token_delta_rms = 0.028868
-memory_gate_mean       = 0.4818
-memory_decay_mean      = 0.4640
-memory_write_scale     = 0.0235
-deq_u_residual         = 0.002800
-deq_memory_residual    = 0.000037
-```
+| run | seed | eval_stateful | top1 | target_prob | deq_residual | u_to_proposal_ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| no_memory | 0 | 1.5044 | 0.5539 | 0.43893 | 0.004319 | 0.324684 |
+| FPM | 0 | 1.4698 | 0.5636 | 0.45369 | 0.002725 | 0.298722 |
+| no_memory | 1 | 1.5102 | 0.5515 | 0.43944 | 0.004355 | 0.322688 |
+| FPM | 1 | 1.4749 | 0.5597 | 0.45079 | 0.002877 | 0.296851 |
 
 Interpretation:
 
-- the memory is not dead;
-- token-wise memory read is not uniform;
-- the memory component converges tightly;
-- the full DEQ residual improves over no-memory;
-- quality improves, but throughput drops.
+- FPM improves loss and target probability on both checked seeds.
+- FPM lowers residual on both checked seeds.
+- `u_to_proposal_ratio` is lower at 16000 than no-memory, consistent with `u_l2_weight=0.03` preserving correction geometry.
 
----
+### 12.2 Longer FPM Runs
 
-## 12. Design Properties
+| run | seed | step | eval_stateful | top1 | target_prob | deq_residual | u_to_proposal_ratio | memory_read_rms | memory_token_delta_rms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FPM | 0 | 16000 | 1.4698 | 0.5636 | 0.45369 | 0.002725 | 0.298722 | 0.039860 | 0.029172 |
+| FPM | 0 | 32000 | 1.3708 | 0.5880 | 0.47383 | 0.002841 | 0.449476 | 0.044480 | 0.035996 |
+| FPM | 2 | 16000 | 1.4764 | 0.5610 | 0.44947 | 0.002704 | 0.285954 | 0.042053 | 0.027888 |
+| FPM | 2 | 32000 | 1.3771 | 0.5875 | 0.47306 | 0.002796 | 0.429655 | 0.044122 | 0.034486 |
 
-The implementation is intentionally minimal enough to make the memory contract
-auditable. The important ownership boundaries are:
+Interpretation:
 
-```text
-persistent owner: MemoryState.state [B,D]
-token-local history: memory_seq [B,T,D]
-fixed-point variable: [u, memory_seq]
-```
+- Longer training continued improving loss and target probability.
+- Residual remained controlled around `0.0027-0.0029`.
+- `u_to_proposal_ratio` grows at 32000, but without the earlier failure pattern: loss improves, target probability improves, and residual does not drift upward catastrophically.
+- Memory remains alive: `memory_read_rms` and `memory_token_delta_rms` do not collapse.
+
+### 12.3 NanoGPT Comparison At 16000 Steps
+
+| model | seed | params | eval_stateful / eval | top1 | target_prob | TPS |
+|---|---:|---:|---:|---:|---:|---:|
+| nanoGPT L2 | 0 | 443008 | 1.6883 | 0.5056 | 0.38127 | ~71100 |
+| nanoGPT L2 | 1 | 443008 | 1.6920 | 0.5018 | 0.37710 | ~90942 |
+| nanoGPT L3 | 0 | 639872 | 1.6594 | 0.5078 | 0.38909 | ~70504 |
+| nanoGPT L3 | 1 | 639872 | 1.6575 | 0.5105 | 0.38862 | ~74700 |
+| FPM | 0 | 544516 | 1.4698 | 0.5636 | 0.45369 | ~2476 |
+| FPM | 1 | 544516 | 1.4749 | 0.5597 | 0.45079 | ~2636 |
+
+Interpretation:
+
+- FPM is much stronger per parameter on this byte-level setup.
+- The current Python/MPS implementation is much slower. This is now mainly an implementation/performance problem, not evidence that the architecture is weak.
 
 ---
 
 ## 13. Structural Invariants
 
-### 13.1 Memory participates before prediction
+### Memory participates before prediction
 
-The memory read is part of the fixed-point operator. It is not a post-DEQ
-backend applied only after `z*` already exists.
+Memory read is part of the fixed-point operator. It is not a post-DEQ backend applied only after `z*` already exists.
 
-### 13.2 Token-specific memory read
+### Token-specific memory read
 
-`memory_token_delta_rms` is nonzero, which means the memory read varies token by token.
+`memory_token_delta_rms` remains nonzero, so memory read varies token by token.
 
-### 13.3 Writer receives gradients from the main objective
+### Writer receives gradients from the main objective
 
-Because memory read is inside `f_theta`, memory parameters affect the current loss directly. They do not depend only on a probe loss for future-block supervision.
+Memory parameters affect current-token loss directly because memory read is inside `f_theta`.
 
-### 13.4 Memory geometry matches the DEQ state
+### Memory geometry matches the DEQ state
 
 Memory writes from:
 
@@ -444,118 +433,63 @@ Memory writes from:
 RMSNorm(P + u) + RMSNorm(C)
 ```
 
-That places memory in the same representational geometry as the DEQ correction.
+This keeps memory in the same representational geometry as the DEQ correction.
 
-### 13.5 Prediction and residual are measured together
+### Prediction and residual are measured together
 
-The key validation target is not only lower language-model loss. The memory
-should improve prediction while preserving or improving fixed-point stability.
-In the current seed 0 run, both eval loss and DEQ residual improved.
+FPM is accepted only when it improves prediction while preserving fixed-point stability. The validated checkpoint improves both against no-memory at 16000.
 
 ---
 
 ## 14. Current Weaknesses
 
-### 14.1 Cost
+### Cost
 
-Throughput drops from roughly `4664 TPS` to `2658 TPS` in the 8000-step seed 0 comparison.
+FPM is much slower than nanoGPT and slower than no-memory AIDEEN in the current Python/MPS implementation. The memory scan is recomputed inside each DEQ function evaluation. Future Rust/WGSL or fused GPU kernels should target this path.
 
-This is expected because memory scan is recomputed inside each DEQ function evaluation. Future Rust/WGSL work should move this toward an efficient scan kernel.
+### No exact long-context recall
 
-### 14.2 Only one confirmed seed at 8000
+The memory is O(1) per stream and compressed. It can carry long-range state, but it is not an exact KV-cache over all previous tokens.
 
-Seed 0 is strong. Seed 1 is required before treating this as stable.
+### Seed 1 at 32000 is not yet checked
 
-### 14.3 Memory state is compressed
+Seeds 0 and 2 are validated at 32000. Seed 1 is validated at 16000. This is enough for the current checkpoint, but not for a final claim.
 
-The memory is O(1), not exact recall. It may need additional mechanisms later for long-document factual recall.
+### No no-memory 32000 baseline was run
 
-### 14.4 Controlled joint solve, not fully free joint memory
+The strongest direct no-memory comparison is at 16000. Longer FPM behavior is good, but a no-memory 32000 baseline would be needed for a perfectly symmetric long-run comparison.
 
-The current design solves `[u, m_seq]`, but `m_seq` is a deterministic trajectory from `u`, not an independently evolving solver variable. This is likely good for stability, but it should be named honestly.
-
-### 14.5 Python loop scan
+### Python loop scan
 
 The current implementation uses a Python loop over sequence length. It is correct for validation, but not final for performance.
 
 ---
 
-## 15. Acceptance Criteria Before Promotion
+## 15. Promotion Status
 
-Do not move this into `aideen.py` default until:
+Current status:
 
-1. Seed 1 confirms the seed 0 trend.
-2. At least one longer run confirms no late degradation.
-3. Memory read remains nonzero and token-differentiated.
-4. `deq_memory_residual` remains small.
-5. `deq_residual` remains lower than no-memory.
-6. Eval loss improves enough to justify the throughput hit.
-7. The code path is cleaned and named as FPM, with experimental variants kept outside the default model.
+```text
+Default for aideen-memory-deq.py: yes
+Default for global aideen.py: no
+Ready for Rust/kernel optimization: not yet, but close enough to plan around
+```
+
+Reasoning:
+
+- FPM shows consistent quality gains at 16000 on seeds 0 and 1.
+- FPM continues improving at 32000 on seeds 0 and 2.
+- Residual remains controlled.
+- Memory remains active and token-differentiated.
+- The implementation is still slow and should remain isolated from the clean no-memory baseline until performance and final defaults are settled.
 
 ---
 
-## 16. Suggested Next Experiments
+## 16. Next Work
 
-### Experiment 1: seed validation
-
-Run `aideen-memory-deq.py` at 8000 steps with seed 1.
-
-Expected pass condition:
-
-```text
-eval_stateful <= no_memory_seed1
-residual < no_memory_seed1
-memory_read_rms nonzero
-memory_token_delta_rms nonzero
-```
-
-### Experiment 2: memory scale calibration
-
-Only after seed validation:
-
-```text
-memory_scale: 0.04, 0.08, 0.12
-```
-
-Goal: find whether the current memory read is underpowered or near optimal.
-
-### Experiment 3: write-scale behavior
-
-Check whether `memory_write_scale` drifting down is healthy selectivity or underwriting.
-
-### Experiment 4: parallel scan design
-
-Port the causal memory scan to a Rust/WGSL associative scan once the math is stable.
-
----
-
-## 17. Naming
-
-Recommended names:
-
-- architecture: `AIDEEN-FPM`
-- mechanism: `Fixed Point Memory`
-- implementation label: `memory_deq_joint`
-- precise mathematical label: `controlled joint fixed-point memory over [u, m_seq]`
-
-Avoid these names:
-
-- `rwkv_memory`, because it is not RWKV;
-- `mamba_memory`, because it is not Mamba;
-- `post_deq_memory`, because the mechanism is not applied only after the DEQ solve;
-- `cache`, because the mechanism is not primarily cache retrieval.
-
----
-
-## 18. Bottom Line
-
-This implementation matches the core FPM intuition closely enough to deserve the name.
-
-It is not finished. It is expensive and still needs seed validation. But the architecture now follows the intended contract:
-
-```text
-memory is no longer outside the fixed point trying to help afterward;
-memory is now part of the fixed-point computation itself.
-```
-
-That is the architectural jump.
+1. Keep `aideen-memory-deq.py` as the FPM checkpoint with simple defaults.
+2. Keep `aideen.py` as the clean no-memory baseline until FPM is ready to become the main default.
+3. Avoid more memory-family churn unless a concrete failure mode appears.
+4. If more validation is needed, prefer one long seed-1 32000 run over broad new ablations.
+5. For speed, move toward fused/parallel scan implementation after the architecture remains stable.
+6. For federated training, preserve deterministic corpus splitting and comparable run headers before scaling experiments.

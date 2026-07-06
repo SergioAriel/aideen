@@ -553,10 +553,11 @@ def main() -> None:
         f"device={device} params_total={params_total} params_trainable={params_trainable} "
         f"batch={args.batch_size} seq_len={args.seq_len} d_model={cfg.d_model} "
         f"deq_iters={cfg.deq_iters} deq_beta={cfg.deq_beta} deq_tol={cfg.deq_tol} "
+        f"deq_f_solver={cfg.deq_f_solver} deq_b_solver={cfg.deq_b_solver} "
         f"proposal=local_conv core=fixed_causal_kv_context core_h_combine=branch_norm "
         f"refine=scale_channel refine_scale_range={cfg.refine_scale_range} "
         f"u_l2_weight={cfg.u_l2_weight} "
-        "backend=disabled memory=disabled post_deq_adapter=disabled experimental_flags=none"
+        "architecture=no_memory_residual_deq output_path=z_star_to_lm_head experimental_flags=none"
     )
     print(ARCHITECTURE_CONTRACT)
 
