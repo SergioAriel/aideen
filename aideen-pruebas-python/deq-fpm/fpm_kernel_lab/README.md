@@ -621,6 +621,60 @@ This fixture is the contract for the next backward-kernel phase. It does not
 change model behavior; it only freezes the exact PyTorch gradients that WGSL
 must match.
 
+## Core `u_next` Backward Kernel
+
+`export_core_unext_backward_fixture.py` and
+`rust_runner/src/bin/core_unext_backward.rs` validate the final local stage of
+one core step:
+
+```text
+candidate = lambda * u
+          + base_scale * dynamic_channel_scale(h_mean) * RMSNorm(raw)
+          + memory_read
+u_next    = (1 - deq_beta) * u + deq_beta * candidate
+```
+
+Validated gradients:
+
+```text
+grad_u
+grad_raw
+grad_h_mean
+grad_memory_read
+grad_lambda_logit
+grad_scale_logit
+grad_dynamic_channel_scale_weight
+grad_dynamic_channel_scale_bias
+```
+
+Current validation:
+
+```text
+B=2,T=16,D=32:
+  u_next max_abs                         ~= 2.98e-8
+  grad_u max_abs                         ~= 9.31e-10
+  grad_raw max_abs                       ~= 9.31e-10
+  grad_lambda_logit max_abs              ~= 4.42e-9
+  grad_scale_logit max_abs               ~= 1.16e-10
+  grad_dynamic_channel_scale_weight      ~= 2.18e-11
+  grad_dynamic_channel_scale_bias        ~= 1.16e-10
+
+B=8,T=128,D=128:
+  u_next max_abs                         ~= 5.96e-8
+  grad_u max_abs                         ~= 1.86e-9
+  grad_raw max_abs                       ~= 2.79e-9
+  grad_lambda_logit max_abs              ~= 6.15e-8
+  grad_scale_logit max_abs               ~= 1.06e-6
+  grad_dynamic_channel_scale_weight      ~= 2.62e-10
+  grad_dynamic_channel_scale_bias        ~= 1.40e-9
+```
+
+The first WGSL version intentionally uses simple per-element reductions for
+clarity and exactness. It is a correctness kernel, not the final optimized
+kernel. Realistic dispatch is currently slow because each `(B,T,D)` element
+recomputes row reductions independently; optimize only after the full backward
+path is mathematically validated.
+
 ## Full Forward Matrix
 
 `run_full_forward_matrix.py` consolidates the integrated forward contract across
