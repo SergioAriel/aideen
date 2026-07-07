@@ -210,3 +210,43 @@ B=8,T=128,D=128:
 
 The current solve fixture can now be connected to WGSL-produced context instead
 of fixture-provided context. That is the next GPU-GPU integration boundary.
+
+## Context + Fixed-Point Solve Integration
+
+The integrated runner computes context on GPU and feeds it into the fixed-point
+solve buffers without CPU readback:
+
+```text
+proposal, x
+  -> context WGSL
+  -> GPU-to-GPU copy into memory/core context slots
+  -> memory scan + core refine + solve control WGSL
+  -> lowest-residual u_star, memory_seq_star
+```
+
+The solve fixture exporter supports:
+
+```text
+--context-mode random      # fixture-provided context, useful for isolated solve
+--context-mode precompute  # Python core.precompute_context(proposal, x)
+```
+
+Latest integrated checks with `--context-mode precompute`:
+
+```text
+B=2,T=16,D=32,deq_iters=8:
+  wgpu_u_star_max_abs         ~= 9.50e-8
+  wgpu_memory_seq_star_max_abs~= 6.71e-8
+  avg integrated dispatch     ~= 3.22 ms
+
+B=8,T=128,D=128,deq_iters=8:
+  wgpu_u_star_max_abs         ~= 2.01e-7
+  wgpu_memory_seq_star_max_abs~= 1.28e-7
+  avg integrated dispatch     ~= 131.31 ms
+  scope                       = full_fixed_point_loop_gpu_wait_no_cpu_copyback
+```
+
+For timing, compare integrated context+solve only against `core_solve` on the
+same precomputed-context fixture. On the latest B=8,T=128,D=128 fixture,
+`core_solve` measured about 126.84 ms, so the context integration adds about
+4.5 ms while preserving numerical equivalence.

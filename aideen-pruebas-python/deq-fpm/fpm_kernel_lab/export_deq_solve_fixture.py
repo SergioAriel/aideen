@@ -52,6 +52,7 @@ def main() -> None:
     parser.add_argument("--deq-tol", type=float, default=1.0e-4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--boundary-mode", choices=("random", "zero"), default="random")
+    parser.add_argument("--context-mode", choices=("random", "precompute"), default="random")
     args = parser.parse_args()
 
     module = load_model_module(args.model_file.resolve())
@@ -65,7 +66,10 @@ def main() -> None:
     u0 = torch.zeros(b, t, d, device=device)
     proposal = torch.randn(b, t, d, device=device)
     x = torch.randn(b, t, d, device=device) * 0.8
-    context = torch.randn(b, t, d, device=device) * 0.05
+    if args.context_mode == "random":
+        context = torch.randn(b, t, d, device=device) * 0.05
+    else:
+        context = core.precompute_context(proposal, x)
     if args.boundary_mode == "random":
         memory_boundary = torch.randn(b, d, device=device) * 0.1
     else:
@@ -134,6 +138,7 @@ def main() -> None:
             "memory_decay_min": cfg.memory_decay_min,
             "memory_decay_max": cfg.memory_decay_max,
             "boundary_mode": args.boundary_mode,
+            "context_mode": args.context_mode,
             "solver_return": "lowest_abs_per_batch",
             "manual_final_step": final_step,
         },
@@ -173,6 +178,17 @@ def main() -> None:
         "memory_gate_bias": write_f32(out_dir / "bias_memory_gate.f32", core.memory_gate.bias),
         "memory_out_weight": write_f32(out_dir / "weight_memory_out.f32", core.memory_out.weight),
         "memory_write_scale_logit": write_f32(out_dir / "scalar_memory_write_scale_logit.f32", core.memory_write_scale_logit.reshape(1)),
+        "core_time_mix_k": write_f32(out_dir / "weight_core_time_mix_k.f32", core.core_time_mix_k.reshape(d)),
+        "core_time_mix_v": write_f32(out_dir / "weight_core_time_mix_v.f32", core.core_time_mix_v.reshape(d)),
+        "core_time_mix_r": write_f32(out_dir / "weight_core_time_mix_r.f32", core.core_time_mix_r.reshape(d)),
+        "core_time_mix_a": write_f32(out_dir / "weight_core_time_mix_a.f32", core.core_time_mix_a.reshape(d)),
+        "core_key_weight": write_f32(out_dir / "weight_core_key.f32", core.core_key.weight),
+        "core_value_weight": write_f32(out_dir / "weight_core_value.f32", core.core_value.weight),
+        "core_receptance_weight": write_f32(out_dir / "weight_core_receptance.f32", core.core_receptance.weight),
+        "core_decay_weight": write_f32(out_dir / "weight_core_decay.f32", core.core_decay_proj.weight),
+        "core_decay_logit": write_f32(out_dir / "bias_core_decay_logit.f32", core.core_decay_logit),
+        "core_out_weight": write_f32(out_dir / "weight_core_out.f32", core.core_out.weight),
+        "core_kv_scale_logit": write_f32(out_dir / "scalar_core_kv_scale_logit.f32", core.core_kv_scale_logit.reshape(1)),
         "deq_beta": write_scalar(out_dir / "scalar_deq_beta.f32", cfg.deq_beta),
         "refine_scale_range": write_scalar(out_dir / "scalar_refine_scale_range.f32", cfg.refine_scale_range),
     }
