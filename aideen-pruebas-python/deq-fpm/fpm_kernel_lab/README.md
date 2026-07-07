@@ -577,6 +577,50 @@ B=2,T=16,D=32,V=256,phantom_k,k=2:
 actual implicit-adjoint kernels exist. Treating it as `phantom_1` would hide a
 training-math change.
 
+## Core Backward Fixture
+
+`export_core_backward_fixture.py` exports the PyTorch-autograd oracle for one
+application of `ResidualCoordinateCore.forward`:
+
+```text
+u_next, memory_seq = core(
+    u,
+    proposal,
+    x,
+    precomputed_context=context,
+    memory_boundary=boundary,
+)
+objective = sum(u_next * grad_u_next)
+```
+
+The fixture intentionally treats `memory_read` as part of the core computation,
+not as an external input, because `phantom_1` sends loss gradient through the
+core call and therefore through the memory scan used inside that call.
+
+Exported gradient references include:
+
+```text
+grad_u
+grad_proposal
+grad_x
+grad_context
+grad_memory_boundary
+grad_norm_*_weight
+grad_u_conv_weight
+grad_{u,p,x}_proj_weight
+grad_refine_mlp_*_{weight,bias}
+grad_lambda_logit
+grad_scale_logit
+grad_dynamic_channel_scale_{weight,bias}
+grad_memory_{key,value,decay,gate,out}_weight
+grad_memory_gate_bias
+grad_memory_write_scale_logit
+```
+
+This fixture is the contract for the next backward-kernel phase. It does not
+change model behavior; it only freezes the exact PyTorch gradients that WGSL
+must match.
+
 ## Full Forward Matrix
 
 `run_full_forward_matrix.py` consolidates the integrated forward contract across
