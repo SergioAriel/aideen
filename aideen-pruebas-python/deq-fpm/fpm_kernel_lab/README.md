@@ -391,6 +391,30 @@ B=8,T=128,V=256:
 The next boundary is integrating loss into the full tokens-to-logits runner.
 Backward/optimizer are still intentionally excluded.
 
+## Backward Phase 1: Cross-Entropy Gradient
+
+The first migrated backward boundary is local and closed-form:
+
+```text
+loss = mean(cross_entropy(logits, targets))
+dL/dlogits = (softmax(logits) - one_hot(targets)) / (batch * seq_len)
+```
+
+This is intentionally validated before any DEQ adjoint work so later backward
+bugs cannot be confused with loss/logits-gradient mistakes.
+
+Latest checks:
+
+```text
+B=2,T=16,V=256:
+  wgpu_grad_logits_max_abs ~= 5.59e-9
+
+B=8,T=128,V=256:
+  wgpu_grad_logits_max_abs ~= 1.22e-9
+```
+
+Forward loss outputs remain validated in the same runner.
+
 ## Full Tokens-To-Loss Validation
 
 The full runner validates the current forward training path:

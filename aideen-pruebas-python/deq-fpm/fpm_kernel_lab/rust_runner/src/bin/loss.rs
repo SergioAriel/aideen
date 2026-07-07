@@ -99,6 +99,11 @@ fn load_fixture(dir: &Path) -> Result<Fixture> {
         &[b, t],
     )?;
     expect_shape(get(&manifest.reference, "loss")?, "loss", &[1])?;
+    expect_shape(
+        get(&manifest.reference, "grad_logits")?,
+        "grad_logits",
+        &[b, t, v],
+    )?;
     let mut tensors = HashMap::new();
     for (key, entry) in manifest.inputs.iter().chain(manifest.reference.iter()) {
         tensors.insert(key.clone(), load_f32(dir, entry)?);
@@ -136,7 +141,7 @@ fn compare(name: &str, got: &[f32], reference: &[f32], atol: f32, rtol: f32) -> 
     ok
 }
 
-async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
     let b = u32::try_from(f.manifest.meta.batch_size)?;
     let t = u32::try_from(f.manifest.meta.seq_len)?;
     let vocab = u32::try_from(f.manifest.meta.vocab_size)?;
@@ -144,7 +149,8 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>)> {
     let chunks = (token_count as usize).div_ceil(256);
     let inputs = pack_inputs(f);
     let scratch = vec![0.0f32; token_count as usize + chunks];
-    let outputs = vec![0.0f32; token_count as usize + 1];
+    let grad_logits_len = (token_count * vocab) as usize;
+    let outputs = vec![0.0f32; token_count as usize + 1 + grad_logits_len];
     let instance = wgpu::Instance::default();
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -353,9 +359,12 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>)> {
     receiver.receive().await.context("map receive")??;
     let mapped = slice.get_mapped_range();
     let out: Vec<f32> = bytemuck::cast_slice(&mapped).to_vec();
+    let loss_offset = token_count as usize;
+    let grad_offset = loss_offset + 1;
     Ok((
-        out[..token_count as usize].to_vec(),
-        vec![out[token_count as usize]],
+        out[..loss_offset].to_vec(),
+        vec![out[loss_offset]],
+        out[grad_offset..grad_offset + grad_logits_len].to_vec(),
     ))
 }
 
@@ -384,7 +393,7 @@ fn main() -> Result<()> {
         f.manifest.meta.vocab_size,
         repeat
     );
-    let (per_token, loss) = pollster::block_on(run_wgpu(&f, repeat))?;
+    let (per_token, loss, grad_logits) = pollster::block_on(run_wgpu(&f, repeat))?;
     let ok_pt = compare(
         "wgpu_loss_per_token",
         &per_token,
@@ -393,7 +402,14 @@ fn main() -> Result<()> {
         1e-3,
     );
     let ok_l = compare("wgpu_loss", &loss, &f.tensors["loss"], 1e-4, 1e-3);
-    if !(ok_pt && ok_l) {
+    let ok_g = compare(
+        "wgpu_grad_logits",
+        &grad_logits,
+        &f.tensors["grad_logits"],
+        1e-5,
+        1e-4,
+    );
+    if !(ok_pt && ok_l && ok_g) {
         bail!("loss validation failed");
     }
     Ok(())

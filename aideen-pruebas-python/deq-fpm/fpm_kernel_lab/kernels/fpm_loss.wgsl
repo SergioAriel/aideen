@@ -12,6 +12,7 @@ struct Shape {
 fn logits_base() -> u32 { return 0u; }
 fn targets_base() -> u32 { return shape.token_count * shape.vocab_size; }
 fn partial_base() -> u32 { return shape.token_count; }
+fn grad_logits_base() -> u32 { return shape.token_count + 1u; }
 
 @compute @workgroup_size(256, 1, 1)
 fn loss_per_token_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -30,6 +31,12 @@ fn loss_per_token_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let loss = log(sum_exp) + max_logit - target_logit;
     outputs[token] = loss;
     scratch[token] = loss;
+    let grad_scale = 1.0 / f32(shape.token_count);
+    for (var v = 0u; v < shape.vocab_size; v = v + 1u) {
+        let p = exp(inputs[logits_base() + token * shape.vocab_size + v] - max_logit) / sum_exp;
+        let y = select(0.0, 1.0, v == target_id);
+        outputs[grad_logits_base() + token * shape.vocab_size + v] = (p - y) * grad_scale;
+    }
 }
 
 @compute @workgroup_size(256, 1, 1)
