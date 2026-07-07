@@ -250,3 +250,45 @@ For timing, compare integrated context+solve only against `core_solve` on the
 same precomputed-context fixture. On the latest B=8,T=128,D=128 fixture,
 `core_solve` measured about 126.84 ms, so the context integration adds about
 4.5 ms while preserving numerical equivalence.
+
+## Proposal Network Validation
+
+The proposal runner reproduces the first model stage:
+
+```text
+tokens
+  -> embedding x
+  -> RMSNorm(x)
+  -> causal depthwise local conv
+  -> GELU-exact point projection
+  -> MLP with GELU-exact
+  -> output RMSNorm
+  -> proposal
+```
+
+The WGSL path keeps the exact-GELU contract by using the validated high-precision
+`erf` approximation instead of switching to tanh-GELU.
+
+Latest checks:
+
+```text
+B=2,T=16,D=32:
+  wgpu_x_max_abs        = 0.0
+  wgpu_proposal_max_abs ~= 4.77e-7
+  avg dispatch          ~= 0.74 ms
+
+B=8,T=128,D=128:
+  wgpu_x_max_abs        = 0.0
+  wgpu_proposal_max_abs ~= 1.43e-6
+  avg dispatch          ~= 7.13 ms
+  scope                 = proposal_gpu_wait_no_copyback
+```
+
+This means the migrated path now covers:
+
+```text
+tokens -> proposal -> context -> fixed-point solve
+```
+
+The next integration boundary is to connect `proposal` outputs to `context` and
+`solve` buffers entirely on GPU.
