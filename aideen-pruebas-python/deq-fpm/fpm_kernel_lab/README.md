@@ -330,3 +330,34 @@ B=8,T=128,D=128,deq_iters=8:
 This still does not include the final `z_star = proposal + u_star`,
 `final_norm`, tied `lm_head`, loss, or optimizer. Those are the next migration
 boundaries before any trainer replacement.
+
+## Logits Head Validation
+
+The logits runner validates the output path:
+
+```text
+proposal, u_star
+  -> z_star = proposal + u_star
+  -> final RMSNorm
+  -> tied lm_head using embedding weights
+  -> logits
+```
+
+Latest checks:
+
+```text
+B=2,T=16,D=32,V=256:
+  wgpu_z_star_max_abs = 0.0
+  wgpu_logits_max_abs ~= 4.77e-6
+  avg dispatch        ~= 0.48 ms
+
+B=8,T=128,D=128,V=256:
+  wgpu_z_star_max_abs = 0.0
+  wgpu_logits_max_abs ~= 2.67e-5
+  avg dispatch        ~= 3.34 ms
+  scope               = logits_gpu_wait_no_copyback
+```
+
+The next boundary is integrating logits into the full runner after solve, then
+adding loss metrics. Optimizer/backward remains out of scope until forward
+equivalence is complete.
