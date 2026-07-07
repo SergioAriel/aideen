@@ -415,6 +415,41 @@ B=8,T=128,V=256:
 
 Forward loss outputs remain validated in the same runner.
 
+## Backward Phase 2: Logits Head And Final RMSNorm
+
+The second backward boundary validates the local chain:
+
+```text
+grad_logits
+  -> tied lm_head backward
+  -> final RMSNorm backward
+  -> grad_z_star
+```
+
+It also validates parameter gradients for:
+
+```text
+embedding_weight  # tied lm_head weight
+final_norm_weight
+```
+
+Latest checks:
+
+```text
+B=2,T=16,D=32,V=256:
+  wgpu_grad_z_star_max_abs           ~= 8.94e-8
+  wgpu_grad_final_norm_weight_max_abs~= 3.58e-7
+  wgpu_grad_embedding_weight_max_abs ~= 4.47e-8
+
+B=8,T=128,D=128,V=256:
+  wgpu_grad_z_star_max_abs           ~= 2.98e-8
+  wgpu_grad_final_norm_weight_max_abs~= 1.79e-6
+  wgpu_grad_embedding_weight_max_abs ~= 8.94e-8
+```
+
+This is still local backward, not the DEQ adjoint. The next boundary is the
+split `z_star = proposal + u_star`, then the implicit/adjoint path for `u_star`.
+
 ## Full Tokens-To-Loss Validation
 
 The full runner validates the current forward training path:
