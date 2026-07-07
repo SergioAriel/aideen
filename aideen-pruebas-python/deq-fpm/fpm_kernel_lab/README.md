@@ -66,3 +66,28 @@ scope               = encode_submit_gpu_wait_no_copyback
 The timing excludes fixture IO, process startup, device creation, pipeline
 creation, and CPU readback. It is a kernel-lab timing, not an end-to-end
 training timing.
+
+## GELU / erf Validation
+
+AIDEEN uses PyTorch `nn.GELU()` default, which is the exact erf-form GELU:
+
+```text
+GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
+```
+
+WGSL has no builtin `erf`, so the lab includes a standalone `erf_gelu`
+validation target before using GELU inside larger kernels.
+
+Latest fixture against PyTorch exact GELU, `n=80018` over `[-20,20]`, dense
+ranges and random normals:
+
+```text
+wgpu_erf_max_abs  ~= 4.58e-7
+wgpu_erf_rms      ~= 1.10e-7
+wgpu_gelu_max_abs ~= 4.77e-7
+wgpu_gelu_rms     ~= 9.59e-8
+avg dispatch      ~= 0.225 ms
+```
+
+Do not replace this with tanh-approx GELU unless the Python reference is changed
+and revalidated as an explicit model change.
