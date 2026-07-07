@@ -435,6 +435,42 @@ B=8,T=128,D=128,V=256,deq_iters=8:
 The next migration phase is no longer forward math; it is either backward /
 optimizer equivalence or trainer integration behind an explicit switch.
 
+## Full Forward Matrix
+
+`run_full_forward_matrix.py` consolidates the integrated forward contract across
+edge and realistic fixtures:
+
+```text
+B=1,T=1,D=16,seed=0,boundary=zero
+B=2,T=16,D=32,seed=0,boundary=random
+B=8,T=128,D=128,seed=0,boundary=random
+B=8,T=128,D=128,seed=1,boundary=random
+B=8,T=128,D=128,seed=2,boundary=zero
+```
+
+All cases validate:
+
+```text
+x, proposal, context, z_star, logits, loss_per_token, loss, u_star, memory_seq_star
+```
+
+Latest matrix result: all cases pass WGSL f32 tolerance. Realistic cases stay in
+the same numerical range as the single-case validation:
+
+```text
+proposal max_abs        ~= 1.43e-6
+context max_abs         <= 2.98e-8
+z_star max_abs          ~= 1.43e-6
+logits max_abs          <= 5.34e-5
+loss_per_token max_abs  <= 5.34e-5
+loss max_abs            <= 7.63e-6
+u_star max_abs          <= 2.05e-7
+memory_seq_star max_abs <= 1.72e-7
+```
+
+Generated fixtures are removed by default; Rust `target/` is kept unless
+`--clean-target` is passed so repeated validation does not pay recompilation.
+
 ## Full Tokens-To-Logits Validation
 
 The full runner now validates:
