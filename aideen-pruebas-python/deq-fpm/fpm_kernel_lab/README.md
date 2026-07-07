@@ -1,0 +1,68 @@
+# AIDEEN FPM Kernel Lab
+
+This folder is a clean kernel workspace for the current Python FPM checkpoint.
+
+It intentionally does not reuse old AIDEEN Rust/WGSL memory kernels. The only source of truth is:
+
+```text
+../aideen-memory-deq.py
+```
+
+## Goal
+
+Build native kernels that reproduce the current Python FPM equations before any integration into training.
+
+The first target is the FPM memory scan:
+
+```text
+u, proposal, context, memory_boundary -> read_seq, memory_seq
+```
+
+The second target is one full FPM core iteration:
+
+```text
+u, proposal, x, context, memory_boundary -> u_next, memory_seq
+```
+
+## Rules
+
+- No architecture changes.
+- No old shader reuse.
+- No trainer integration before fixture equivalence passes.
+- Python reference remains authoritative.
+- Generated fixtures and run outputs are not committed unless explicitly requested.
+
+## Validation Order
+
+1. Export deterministic fixture from Python.
+2. Validate CPU reference from fixture.
+3. Implement fresh WGSL/Rust kernel against the fixture.
+4. Compare `read_seq` and `memory_seq` against Python reference.
+5. Only then consider integration into `aideen-memory-deq.py`.
+
+## Current Kernel Shape
+
+The WGSL memory scan is split into four portable stages:
+
+1. `fpm_source_main`: compute `RMSNorm(proposal + u) + RMSNorm(context)` once.
+2. `fpm_project_main`: compute key/value/decay/gate projections.
+3. `fpm_scan_main`: recurrent per-channel scan across sequence.
+4. `fpm_read_main`: normalize memory state and project readout.
+
+This separation is intentional. A single dispatch cannot globally synchronize
+all workgroups, and `read_t` needs the full vector `memory_t`.
+
+## Latest Isolated Check
+
+Fixture `B=8,T=128,D=128`:
+
+```text
+wgpu_read_max_abs   ~= 2.98e-8
+wgpu_memory_max_abs ~= 6.71e-8
+avg dispatch timing ~= 4.57 ms
+scope               = encode_submit_gpu_wait_no_copyback
+```
+
+The timing excludes fixture IO, process startup, device creation, pipeline
+creation, and CPU readback. It is a kernel-lab timing, not an end-to-end
+training timing.
