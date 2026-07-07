@@ -62,6 +62,7 @@ def main() -> None:
     core = model.core
     b, t, d = args.batch_size, args.seq_len, args.d_model
     tokens = torch.randint(0, cfg.vocab_size, (b, t), device=device, dtype=torch.long)
+    targets = torch.randint(0, cfg.vocab_size, (b, t), device=device, dtype=torch.long)
     if args.boundary_mode == "random":
         memory_boundary = torch.randn(b, d, device=device) * 0.1
     else:
@@ -116,6 +117,12 @@ def main() -> None:
         torchdeq_memory_max_abs = float((deq_memory_seq - lowest_memory_seq).abs().max().detach().cpu())
         z_star = proposal + lowest_u
         logits = model.lm_head(model.final_norm(z_star))
+        loss_per_token = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, cfg.vocab_size),
+            targets.reshape(-1),
+            reduction="none",
+        ).reshape(b, t)
+        loss = loss_per_token.mean().reshape(1)
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -143,6 +150,7 @@ def main() -> None:
         },
         "inputs": {
             "tokens": write_f32(out_dir / "input_tokens.f32", tokens.to(torch.float32)),
+            "targets": write_f32(out_dir / "input_targets.f32", targets.to(torch.float32)),
             "memory_boundary": write_f32(out_dir / "input_memory_boundary.f32", memory_boundary),
         },
         "weights": {},
@@ -203,6 +211,8 @@ def main() -> None:
         "context": write_f32(out_dir / "ref_context.f32", context),
         "z_star": write_f32(out_dir / "ref_z_star.f32", z_star),
         "logits": write_f32(out_dir / "ref_logits.f32", logits),
+        "loss_per_token": write_f32(out_dir / "ref_loss_per_token.f32", loss_per_token),
+        "loss": write_f32(out_dir / "ref_loss.f32", loss),
         "u_star": write_f32(out_dir / "ref_u_star.f32", lowest_u),
         "memory_seq_star": write_f32(out_dir / "ref_memory_seq_star.f32", lowest_memory_seq),
         "memory_state_out": write_f32(out_dir / "ref_memory_state_out.f32", lowest_memory_seq[:, -1, :]),

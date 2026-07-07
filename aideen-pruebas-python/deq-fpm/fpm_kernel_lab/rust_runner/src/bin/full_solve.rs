@@ -83,6 +83,15 @@ struct LogitsShape {
     vocab_size: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LossShape {
+    batch_size: u32,
+    seq_len: u32,
+    vocab_size: u32,
+    token_count: u32,
+}
+
 #[derive(Debug, Deserialize)]
 struct TensorEntry {
     file: String,
@@ -196,6 +205,7 @@ fn load_fixture(dir: &Path) -> Result<Fixture> {
     checked_product(&[d, d], "D*D")?;
 
     expect_shape(get(&manifest.inputs, "tokens")?, "tokens", &[b, t])?;
+    expect_shape(get(&manifest.inputs, "targets")?, "targets", &[b, t])?;
     expect_shape(
         get(&manifest.inputs, "memory_boundary")?,
         "memory_boundary",
@@ -328,6 +338,12 @@ fn load_fixture(dir: &Path) -> Result<Fixture> {
         "logits",
         &[b, t, vocab],
     )?;
+    expect_shape(
+        get(&manifest.reference, "loss_per_token")?,
+        "loss_per_token",
+        &[b, t],
+    )?;
+    expect_shape(get(&manifest.reference, "loss")?, "loss", &[1])?;
 
     let mut tensors = HashMap::new();
     for (key, entry) in manifest
@@ -420,6 +436,15 @@ fn pack_logits_weights(f: &Fixture) -> Vec<f32> {
     let mut v = Vec::new();
     v.extend(&f.tensors["final_norm_weight"]);
     v.extend(&f.tensors["embedding_weight"]);
+    v
+}
+
+fn pack_loss_inputs(f: &Fixture) -> Vec<f32> {
+    let logits_len =
+        f.manifest.meta.batch_size * f.manifest.meta.seq_len * f.manifest.meta.vocab_size;
+    let mut v = Vec::new();
+    v.extend(std::iter::repeat(0.0).take(logits_len));
+    v.extend(&f.tensors["targets"]);
     v
 }
 
@@ -592,6 +617,8 @@ async fn run_wgpu(
     Vec<f32>,
     Vec<f32>,
     Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
 )> {
     let b = u32::try_from(f.manifest.meta.batch_size).context("batch u32")?;
     let t = u32::try_from(f.manifest.meta.seq_len).context("seq u32")?;
@@ -677,6 +704,12 @@ async fn run_wgpu(
         d_model: d,
         vocab_size: vocab,
     };
+    let loss_shape = LossShape {
+        batch_size: b,
+        seq_len: t,
+        vocab_size: vocab,
+        token_count: b * t,
+    };
     let proposal_shape = ProposalShape {
         batch_size: b,
         seq_len: t,
@@ -696,6 +729,7 @@ async fn run_wgpu(
     let proposal_weights = pack_proposal_weights(f);
     let logits_inputs = pack_logits_inputs(f);
     let logits_weights = pack_logits_weights(f);
+    let loss_inputs = pack_loss_inputs(f);
     let memory_scratch = vec![0.0f32; 5 * n3];
     let memory_outputs = vec![0.0f32; 2 * n3];
     let context_scratch = vec![0.0f32; 7 * n3];
@@ -704,6 +738,9 @@ async fn run_wgpu(
     let proposal_outputs = vec![0.0f32; 2 * n3];
     let logits_scratch = vec![0.0f32; 2 * n3];
     let logits_outputs = vec![0.0f32; (b * t * vocab) as usize];
+    let loss_chunks = ((b * t) as usize).div_ceil(256);
+    let loss_scratch = vec![0.0f32; (b * t) as usize + loss_chunks];
+    let loss_outputs = vec![0.0f32; (b * t) as usize + 1];
     let core_inputs = pack_core_inputs_with_zero_memory(f);
     let core_weights = pack_core_weights(f);
     let core_scratch_len = checked_product(&[8, n3], "8*n3")?
@@ -751,6 +788,11 @@ async fn run_wgpu(
     let logits_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("logits-shape"),
         contents: bytemuck::bytes_of(&logits_shape),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let loss_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("loss-shape"),
+        contents: bytemuck::bytes_of(&loss_shape),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let context_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -833,6 +875,21 @@ async fn run_wgpu(
         contents: bytemuck::cast_slice(&logits_outputs),
         usage: storage_usage,
     });
+    let loss_inputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("loss-inputs"),
+        contents: bytemuck::cast_slice(&loss_inputs),
+        usage: storage_usage,
+    });
+    let loss_scratch_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("loss-scratch"),
+        contents: bytemuck::cast_slice(&loss_scratch),
+        usage: storage_usage,
+    });
+    let loss_outputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("loss-outputs"),
+        contents: bytemuck::cast_slice(&loss_outputs),
+        usage: storage_usage,
+    });
     let memory_outputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("memory-outputs"),
         contents: bytemuck::cast_slice(&memory_outputs),
@@ -884,6 +941,7 @@ async fn run_wgpu(
     let context_shape_bytes = std::mem::size_of::<ContextShape>() as u64;
     let proposal_shape_bytes = std::mem::size_of::<ProposalShape>() as u64;
     let logits_shape_bytes = std::mem::size_of::<LogitsShape>() as u64;
+    let loss_shape_bytes = std::mem::size_of::<LossShape>() as u64;
     let memory_inputs_bytes = bytes_len_f32(memory_inputs.len(), "memory_inputs")?;
     let memory_weights_bytes = bytes_len_f32(memory_weights.len(), "memory_weights")?;
     let context_inputs_bytes = bytes_len_f32(context_inputs.len(), "context_inputs")?;
@@ -892,6 +950,7 @@ async fn run_wgpu(
     let proposal_weights_bytes = bytes_len_f32(proposal_weights.len(), "proposal_weights")?;
     let logits_inputs_bytes = bytes_len_f32(logits_inputs.len(), "logits_inputs")?;
     let logits_weights_bytes = bytes_len_f32(logits_weights.len(), "logits_weights")?;
+    let loss_inputs_bytes = bytes_len_f32(loss_inputs.len(), "loss_inputs")?;
     let memory_scratch_bytes = bytes_len_f32(memory_scratch.len(), "memory_scratch")?;
     let context_scratch_bytes = bytes_len_f32(context_scratch.len(), "context_scratch")?;
     let context_outputs_bytes = bytes_len_f32(context_outputs.len(), "context_outputs")?;
@@ -899,6 +958,8 @@ async fn run_wgpu(
     let proposal_outputs_bytes = bytes_len_f32(proposal_outputs.len(), "proposal_outputs")?;
     let logits_scratch_bytes = bytes_len_f32(logits_scratch.len(), "logits_scratch")?;
     let logits_outputs_bytes = bytes_len_f32(logits_outputs.len(), "logits_outputs")?;
+    let loss_scratch_bytes = bytes_len_f32(loss_scratch.len(), "loss_scratch")?;
+    let loss_outputs_bytes = bytes_len_f32(loss_outputs.len(), "loss_outputs")?;
     let memory_outputs_bytes = bytes_len_f32(memory_outputs.len(), "memory_outputs")?;
     let core_inputs_bytes = bytes_len_f32(core_inputs.len(), "core_inputs")?;
     let core_weights_bytes = bytes_len_f32(core_weights.len(), "core_weights")?;
@@ -934,6 +995,10 @@ async fn run_wgpu(
     let logits_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("fpm-logits"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../../../kernels/fpm_logits.wgsl").into()),
+    });
+    let loss_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fpm-loss"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../../../kernels/fpm_loss.wgsl").into()),
     });
 
     let make_layout = |label: &str,
@@ -1041,6 +1106,51 @@ async fn run_wgpu(
         logits_scratch_bytes,
         logits_outputs_bytes,
     )?;
+    let loss_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("loss-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(binding_size(loss_shape_bytes, "loss-shape")?),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(binding_size(loss_inputs_bytes, "loss-inputs")?),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(binding_size(loss_scratch_bytes, "loss-scratch")?),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(binding_size(loss_outputs_bytes, "loss-outputs")?),
+                },
+                count: None,
+            },
+        ],
+    });
     let memory_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("memory-pipeline-layout"),
         bind_group_layouts: &[&memory_layout],
@@ -1064,6 +1174,11 @@ async fn run_wgpu(
     let logits_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("logits-pipeline-layout"),
         bind_group_layouts: &[&logits_layout],
+        push_constant_ranges: &[],
+    });
+    let loss_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("loss-pipeline-layout"),
+        bind_group_layouts: &[&loss_layout],
         push_constant_ranges: &[],
     });
     let solve_shape_bytes = std::mem::size_of::<SolveShape>() as u64;
@@ -1172,6 +1287,14 @@ async fn run_wgpu(
             entry_point: entry,
         })
     };
+    let make_loss_pipeline = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&loss_pipeline_layout),
+            module: &loss_shader,
+            entry_point: entry,
+        })
+    };
     let p_mem_source = make_memory_pipeline("fpm_source_main");
     let p_mem_project = make_memory_pipeline("fpm_project_main");
     let p_mem_scan = make_memory_pipeline("fpm_scan_main");
@@ -1196,6 +1319,9 @@ async fn run_wgpu(
     let p_proposal_out = make_proposal_pipeline("proposal_out_main");
     let p_logits_norm = make_logits_pipeline("logits_norm_main");
     let p_logits_head = make_logits_pipeline("logits_head_main");
+    let p_loss_token = make_loss_pipeline("loss_per_token_main");
+    let p_loss_partial = make_loss_pipeline("loss_reduce_partial_main");
+    let p_loss_final = make_loss_pipeline("loss_reduce_final_main");
     let p_solve_partial = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("solve_residual_partial_main"),
         layout: Some(&solve_pipeline_layout),
@@ -1345,6 +1471,28 @@ async fn run_wgpu(
             },
         ],
     });
+    let loss_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("loss-bind"),
+        layout: &loss_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: loss_shape_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: loss_inputs_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: loss_scratch_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: loss_outputs_buf.as_entire_binding(),
+            },
+        ],
+    });
     let solve_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("solve-bind"),
         layout: &solve_layout,
@@ -1479,6 +1627,19 @@ async fn run_wgpu(
         pass.set_pipeline(&p_logits_head);
         pass.dispatch_workgroups((b * t).div_ceil(8), vocab.div_ceil(8), 1);
     };
+    let dispatch_loss = |encoder: &mut wgpu::CommandEncoder| {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("loss-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &loss_bind, &[]);
+        pass.set_pipeline(&p_loss_token);
+        pass.dispatch_workgroups((b * t).div_ceil(256), 1, 1);
+        pass.set_pipeline(&p_loss_partial);
+        pass.dispatch_workgroups((b * t).div_ceil(256), 1, 1);
+        pass.set_pipeline(&p_loss_final);
+        pass.dispatch_workgroups(1, 1, 1);
+    };
     let dispatch_solve = |encoder: &mut wgpu::CommandEncoder| {
         encoder.copy_buffer_to_buffer(
             &memory_inputs_init_buf,
@@ -1604,6 +1765,14 @@ async fn run_wgpu(
             read_seq_bytes,
         );
         dispatch_logits(encoder);
+        encoder.copy_buffer_to_buffer(
+            &logits_outputs_buf,
+            0,
+            &loss_inputs_buf,
+            0,
+            logits_outputs_bytes,
+        );
+        dispatch_loss(encoder);
     };
 
     let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1662,6 +1831,12 @@ async fn run_wgpu(
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let loss_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("loss-staging"),
+        size: loss_outputs_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let memory_staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lowest-memory-staging"),
         size: n3_bytes,
@@ -1707,6 +1882,7 @@ async fn run_wgpu(
         0,
         logits_outputs_bytes,
     );
+    encoder.copy_buffer_to_buffer(&loss_outputs_buf, 0, &loss_staging, 0, loss_outputs_bytes);
     queue.submit(Some(encoder.finish()));
 
     let core_slice = u_staging.slice(..);
@@ -1715,6 +1891,7 @@ async fn run_wgpu(
     let context_slice = context_staging.slice(..);
     let z_slice = z_staging.slice(..);
     let logits_slice = logits_staging.slice(..);
+    let loss_slice = loss_staging.slice(..);
     let (core_sender, core_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     let (memory_sender, memory_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     let (proposal_sender, proposal_receiver) =
@@ -1722,6 +1899,7 @@ async fn run_wgpu(
     let (context_sender, context_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     let (z_sender, z_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     let (logits_sender, logits_receiver) = futures_intrusive::channel::shared::oneshot_channel();
+    let (loss_sender, loss_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     core_slice.map_async(wgpu::MapMode::Read, move |v| core_sender.send(v).unwrap());
     memory_slice.map_async(wgpu::MapMode::Read, move |v| memory_sender.send(v).unwrap());
     proposal_slice.map_async(wgpu::MapMode::Read, move |v| {
@@ -1732,6 +1910,7 @@ async fn run_wgpu(
     });
     z_slice.map_async(wgpu::MapMode::Read, move |v| z_sender.send(v).unwrap());
     logits_slice.map_async(wgpu::MapMode::Read, move |v| logits_sender.send(v).unwrap());
+    loss_slice.map_async(wgpu::MapMode::Read, move |v| loss_sender.send(v).unwrap());
     device.poll(wgpu::Maintain::Wait);
     core_receiver
         .receive()
@@ -1754,33 +1933,54 @@ async fn run_wgpu(
         .receive()
         .await
         .context("logits map receive")??;
+    loss_receiver
+        .receive()
+        .await
+        .context("loss map receive")??;
     let core_mapped = core_slice.get_mapped_range();
     let memory_mapped = memory_slice.get_mapped_range();
     let proposal_mapped = proposal_slice.get_mapped_range();
     let context_mapped = context_slice.get_mapped_range();
     let z_mapped = z_slice.get_mapped_range();
     let logits_mapped = logits_slice.get_mapped_range();
+    let loss_mapped = loss_slice.get_mapped_range();
     let u_star = bytemuck::cast_slice(&core_mapped).to_vec();
     let memory_seq = bytemuck::cast_slice(&memory_mapped).to_vec();
     let proposal_outputs: Vec<f32> = bytemuck::cast_slice(&proposal_mapped).to_vec();
     let context = bytemuck::cast_slice(&context_mapped).to_vec();
     let z_star = bytemuck::cast_slice(&z_mapped).to_vec();
     let logits = bytemuck::cast_slice(&logits_mapped).to_vec();
+    let loss_outputs: Vec<f32> = bytemuck::cast_slice(&loss_mapped).to_vec();
     drop(core_mapped);
     drop(memory_mapped);
     drop(proposal_mapped);
     drop(context_mapped);
     drop(z_mapped);
     drop(logits_mapped);
+    drop(loss_mapped);
     u_staging.unmap();
     memory_staging.unmap();
     proposal_staging.unmap();
     context_staging.unmap();
     z_staging.unmap();
     logits_staging.unmap();
+    loss_staging.unmap();
     let x = proposal_outputs[..n3].to_vec();
     let proposal = proposal_outputs[n3..].to_vec();
-    Ok((x, proposal, context, z_star, logits, u_star, memory_seq))
+    let token_count = (b * t) as usize;
+    let loss_per_token = loss_outputs[..token_count].to_vec();
+    let loss = vec![loss_outputs[token_count]];
+    Ok((
+        x,
+        proposal,
+        context,
+        z_star,
+        logits,
+        loss_per_token,
+        loss,
+        u_star,
+        memory_seq,
+    ))
 }
 
 fn main() -> Result<()> {
@@ -1812,7 +2012,7 @@ fn main() -> Result<()> {
         f.manifest.meta.deq_iters,
         repeat
     );
-    let (x, proposal, context, z_star, logits, u_star, memory_seq) =
+    let (x, proposal, context, z_star, logits, loss_per_token, loss, u_star, memory_seq) =
         pollster::block_on(run_wgpu(&f, repeat))?;
     let ok_x = compare("wgpu_x", &x, &f.tensors["x"], 1e-4, 1e-3);
     let ok_p = compare(
@@ -1825,6 +2025,14 @@ fn main() -> Result<()> {
     let ok_c = compare("wgpu_context", &context, &f.tensors["context"], 1e-4, 1e-3);
     let ok_z = compare("wgpu_z_star", &z_star, &f.tensors["z_star"], 1e-4, 1e-3);
     let ok_l = compare("wgpu_logits", &logits, &f.tensors["logits"], 1e-4, 1e-3);
+    let ok_loss_pt = compare(
+        "wgpu_loss_per_token",
+        &loss_per_token,
+        &f.tensors["loss_per_token"],
+        1e-4,
+        1e-3,
+    );
+    let ok_loss = compare("wgpu_loss", &loss, &f.tensors["loss"], 1e-4, 1e-3);
     let ok_u = compare("wgpu_u_star", &u_star, &f.tensors["u_star"], 1e-4, 1e-3);
     let ok_m = compare(
         "wgpu_memory_seq_star",
@@ -1833,7 +2041,7 @@ fn main() -> Result<()> {
         1e-4,
         1e-3,
     );
-    if !(ok_x && ok_p && ok_c && ok_z && ok_l && ok_u && ok_m) {
+    if !(ok_x && ok_p && ok_c && ok_z && ok_l && ok_loss_pt && ok_loss && ok_u && ok_m) {
         bail!("full solve validation failed");
     }
     Ok(())
