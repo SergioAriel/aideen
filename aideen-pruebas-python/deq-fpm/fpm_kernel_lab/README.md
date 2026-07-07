@@ -494,6 +494,41 @@ B=8,T=128,D=128,V=256,deq_iters=8:
 The next migration phase is no longer forward math; it is either backward /
 optimizer equivalence or trainer integration behind an explicit switch.
 
+## Backward Modes Contract
+
+The Python lab currently trains through TorchDEQ `DEQSliced` with default
+`grad=1` and without `ift=True`. Therefore the migration default is:
+
+```text
+backward_mode = phantom_1
+```
+
+Training semantics:
+
+```text
+1. solve fixed point without gradient
+2. detach lowest-residual joint state
+3. apply f_theta once with gradient tracking
+4. compute logits/loss from that one-step phantom state
+```
+
+This is intentionally different from eval/inference semantics:
+
+```text
+eval logits use lowest_u directly
+train logits use phantom_1_u = f_theta(lowest_joint).u
+```
+
+Future experimental modes are reserved but not default:
+
+```text
+phantom_k   # k unrolled f_theta applications after detached solve
+ift_picard  # implicit/Picard adjoint, changes training math and needs runs
+```
+
+Do not swap `phantom_1` for `ift_picard` during migration. That would be an
+architecture/training-dynamics experiment, not a faithful Rust/WGSL port.
+
 ## Full Forward Matrix
 
 `run_full_forward_matrix.py` consolidates the integrated forward contract across

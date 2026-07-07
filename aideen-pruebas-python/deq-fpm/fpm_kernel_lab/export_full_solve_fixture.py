@@ -42,7 +42,7 @@ def batch_mask(mask: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Te
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export deterministic full FPM solve fixture from tokens.")
-    parser.add_argument("--model-file", type=Path, default=Path("../aideen-memory-deq.py"))
+    parser.add_argument("--model-file", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("fixtures/fpm_full_solve"))
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--batch-size", type=int, default=2)
@@ -54,7 +54,8 @@ def main() -> None:
     parser.add_argument("--boundary-mode", choices=("random", "zero"), default="random")
     args = parser.parse_args()
 
-    module = load_model_module(args.model_file.resolve())
+    model_file = args.model_file or (Path(__file__).resolve().parent.parent / "aideen-memory-deq.py")
+    module = load_model_module(model_file.resolve())
     device = module.choose_device(args.device)
     torch.manual_seed(args.seed)
     cfg = module.AideenConfig(d_model=args.d_model, deq_iters=args.deq_iters, deq_tol=args.deq_tol)
@@ -123,6 +124,21 @@ def main() -> None:
             reduction="none",
         ).reshape(b, t)
         loss = loss_per_token.mean().reshape(1)
+        train_u_star, train_memory_seq = core(
+            lowest_u,
+            proposal,
+            x,
+            precomputed_context=context,
+            memory_boundary=boundary,
+        )
+        train_z_star = proposal + train_u_star
+        train_logits = model.lm_head(model.final_norm(train_z_star))
+        train_loss_per_token = torch.nn.functional.cross_entropy(
+            train_logits.reshape(-1, cfg.vocab_size),
+            targets.reshape(-1),
+            reduction="none",
+        ).reshape(b, t)
+        train_loss = train_loss_per_token.mean().reshape(1)
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -218,6 +234,12 @@ def main() -> None:
         "memory_state_out": write_f32(out_dir / "ref_memory_state_out.f32", lowest_memory_seq[:, -1, :]),
         "lowest_abs": write_f32(out_dir / "ref_lowest_abs.f32", lowest_abs),
         "lowest_step": write_f32(out_dir / "ref_lowest_step.f32", lowest_step),
+        "train_u_star": write_f32(out_dir / "ref_train_u_star.f32", train_u_star),
+        "train_memory_seq_star": write_f32(out_dir / "ref_train_memory_seq_star.f32", train_memory_seq),
+        "train_z_star": write_f32(out_dir / "ref_train_z_star.f32", train_z_star),
+        "train_logits": write_f32(out_dir / "ref_train_logits.f32", train_logits),
+        "train_loss_per_token": write_f32(out_dir / "ref_train_loss_per_token.f32", train_loss_per_token),
+        "train_loss": write_f32(out_dir / "ref_train_loss.f32", train_loss),
     }
     with (out_dir / "manifest.json").open("w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
