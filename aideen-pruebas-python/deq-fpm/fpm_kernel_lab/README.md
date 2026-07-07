@@ -167,16 +167,25 @@ Latest checks:
 B=2,T=16,D=32,deq_iters=8:
   wgpu_u_star_max_abs         ~= 6.71e-8
   wgpu_memory_seq_star_max_abs~= 3.35e-8
-  avg solve dispatch          ~= 8.59 ms
+  avg solve dispatch          ~= 6.08 ms
 
 B=8,T=128,D=128,deq_iters=8:
   wgpu_u_star_max_abs         ~= 1.64e-7
   wgpu_memory_seq_star_max_abs~= 6.71e-8
-  avg solve dispatch          ~= 193.92 ms
+  avg solve dispatch          ~= 89.39 ms
   scope                       = full_fixed_point_loop_gpu_wait_no_cpu_copyback
 ```
 
-The current solve-control residual reduction is intentionally simple and serial
-per batch. It validates the solver contract first. The next performance target
-is a parallel residual/lowest-selection reduction, without changing the solver
-return semantics.
+The solve-control path now computes residual partial sums in parallel and copies
+the selected `lowest_u` / `lowest_memory_seq` in parallel when a batch improves.
+This preserves the `torchdeq` lowest-residual return semantics while avoiding
+the previous serial tensor copy in the control shader.
+
+The next migration target is the real context precompute path:
+
+```text
+proposal, x -> precomputed_context
+```
+
+The current solve fixture receives `context` as an input; the full model path
+must compute it from the current Python equations before trainer integration.

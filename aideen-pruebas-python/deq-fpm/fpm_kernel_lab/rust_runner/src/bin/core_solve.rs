@@ -45,7 +45,11 @@ struct SolveShape {
     batch_size: u32,
     seq_len: u32,
     d_model: u32,
+    chunks_per_batch: u32,
+    chunk_size: u32,
     _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -319,6 +323,8 @@ fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
     let t = f.manifest.meta.seq_len;
     let d = f.manifest.meta.d_model;
     let h = f.manifest.meta.mlp_mult * d;
+    let chunk_size = 256usize;
+    let chunks_per_batch = checked_product(&[t, d], "T*D")?.div_ceil(chunk_size);
     let n3 = checked_product(&[b, t, d], "B*T*D")?;
     let nd2 = checked_product(&[d, d], "D*D")?;
     for (name, value) in [
@@ -329,6 +335,7 @@ fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
         ("D y/8", d.div_ceil(8)),
         ("D y/64", d.div_ceil(64)),
         ("H y/8", h.div_ceil(8)),
+        ("residual chunks y", chunks_per_batch),
     ] {
         if value > limits.max_compute_workgroups_per_dimension as usize {
             bail!(
@@ -363,6 +370,12 @@ fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
         .and_then(|v| v.checked_add(bth))
         .and_then(|v| v.checked_add(n3))
         .context("core scratch length overflow")?;
+    let b_chunks = checked_product(&[b, chunks_per_batch], "B*chunks")?;
+    let solve_state_len = checked_product(&[3, n3], "solve 3*n3")?
+        .checked_add(2 * b)
+        .and_then(|v| v.checked_add(b_chunks))
+        .and_then(|v| v.checked_add(b))
+        .context("solve_state length overflow")?;
     for (name, len) in [
         ("memory_inputs", memory_inputs),
         ("memory_weights", memory_weights),
@@ -372,6 +385,7 @@ fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
         ("core_weights", core_weights),
         ("core_scratch", core_scratch),
         ("core_outputs", n3),
+        ("solve_state", solve_state_len),
     ] {
         let bytes = bytes_len_f32(len, name)?;
         if bytes > storage_limit {
@@ -387,6 +401,11 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec
     let d = u32::try_from(f.manifest.meta.d_model).context("d u32")?;
     let h = u32::try_from(f.manifest.meta.mlp_mult * f.manifest.meta.d_model).context("h u32")?;
     let k = u32::try_from(f.manifest.meta.refine_kernel_size).context("kernel u32")?;
+    let chunk_size = 256usize;
+    let chunks_per_batch =
+        checked_product(&[f.manifest.meta.seq_len, f.manifest.meta.d_model], "T*D")?
+            .div_ceil(chunk_size);
+    let chunks_per_batch_u32 = u32::try_from(chunks_per_batch).context("chunks u32")?;
     let n3 = (b * t * d) as usize;
     let nh3 = (b * t * h) as usize;
     let nbd = (b * d) as usize;
@@ -440,7 +459,11 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec
         batch_size: b,
         seq_len: t,
         d_model: d,
+        chunks_per_batch: chunks_per_batch_u32,
+        chunk_size: u32::try_from(chunk_size).context("chunk u32")?,
         _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
     };
 
     let memory_inputs = pack_memory_inputs(f);
@@ -466,6 +489,8 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec
     solve_state.extend(std::iter::repeat(0.0).take(n3)); // lowest memory_seq
     solve_state.extend(&lowest_abs);
     solve_state.extend(&lowest_step);
+    solve_state.extend(std::iter::repeat(0.0).take((b as usize) * chunks_per_batch));
+    solve_state.extend(std::iter::repeat(0.0).take(b as usize));
 
     let storage_usage =
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
@@ -760,11 +785,23 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec
     let p_core_mlp0 = make_core_pipeline("core_mlp0_main");
     let p_core_raw = make_core_pipeline("core_raw_main");
     let p_core_u_next = make_core_pipeline("core_u_next_main");
+    let p_solve_partial = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("solve_residual_partial_main"),
+        layout: Some(&solve_pipeline_layout),
+        module: &solve_shader,
+        entry_point: "solve_residual_partial_main",
+    });
     let p_solve_update = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("solve_update_lowest_main"),
         layout: Some(&solve_pipeline_layout),
         module: &solve_shader,
         entry_point: "solve_update_lowest_main",
+    });
+    let p_solve_copy = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("solve_copy_lowest_main"),
+        layout: Some(&solve_pipeline_layout),
+        module: &solve_shader,
+        entry_point: "solve_copy_lowest_main",
     });
 
     let memory_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -929,8 +966,12 @@ async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec
                     timestamp_writes: None,
                 });
                 pass.set_bind_group(0, &solve_bind, &[]);
+                pass.set_pipeline(&p_solve_partial);
+                pass.dispatch_workgroups(1, b, chunks_per_batch_u32);
                 pass.set_pipeline(&p_solve_update);
                 pass.dispatch_workgroups(b, 1, 1);
+                pass.set_pipeline(&p_solve_copy);
+                pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
             }
             encoder.copy_buffer_to_buffer(
                 &core_outputs_buf,
