@@ -146,3 +146,37 @@ B=8,T=128,D=128:
 This validates the first GPU-only handoff boundary. The next migration target is
 one full DEQ solve step loop around this integrated core step, still behind the
 kernel lab and still compared against Python fixtures before trainer integration.
+
+## Fixed-Point Solve Validation
+
+The solve fixture matches `torchdeq` in inference mode:
+
+```text
+torchdeq.eval()
+solver_return = lowest_abs_per_batch
+```
+
+This matters because `torchdeq.fixed_point_iter` returns the lowest-residual
+estimate, not necessarily the final iteration. The WGSL solve runner therefore
+tracks `lowest_u` and `lowest_memory_seq` while iterating the integrated core
+step.
+
+Latest checks:
+
+```text
+B=2,T=16,D=32,deq_iters=8:
+  wgpu_u_star_max_abs         ~= 6.71e-8
+  wgpu_memory_seq_star_max_abs~= 3.35e-8
+  avg solve dispatch          ~= 8.59 ms
+
+B=8,T=128,D=128,deq_iters=8:
+  wgpu_u_star_max_abs         ~= 1.64e-7
+  wgpu_memory_seq_star_max_abs~= 6.71e-8
+  avg solve dispatch          ~= 193.92 ms
+  scope                       = full_fixed_point_loop_gpu_wait_no_cpu_copyback
+```
+
+The current solve-control residual reduction is intentionally simple and serial
+per batch. It validates the solver contract first. The next performance target
+is a parallel residual/lowest-selection reduction, without changing the solver
+return semantics.
