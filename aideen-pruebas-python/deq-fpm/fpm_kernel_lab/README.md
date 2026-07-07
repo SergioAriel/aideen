@@ -187,5 +187,26 @@ The next migration target is the real context precompute path:
 proposal, x -> precomputed_context
 ```
 
-The current solve fixture receives `context` as an input; the full model path
-must compute it from the current Python equations before trainer integration.
+## Context Precompute Validation
+
+The context kernel reproduces:
+
+```text
+proposal, x -> p_proj(RMSNorm(proposal)) + x_proj(RMSNorm(x)) -> causal KV read -> context
+```
+
+Latest checks:
+
+```text
+B=2,T=16,D=32:
+  wgpu_context_max_abs ~= 1.12e-8
+  avg dispatch         ~= 0.63 ms
+
+B=8,T=128,D=128:
+  wgpu_context_max_abs ~= 2.98e-8
+  avg dispatch         ~= 5.47 ms
+  scope                = context_precompute_gpu_wait_no_copyback
+```
+
+The current solve fixture can now be connected to WGSL-produced context instead
+of fixture-provided context. That is the next GPU-GPU integration boundary.
