@@ -114,6 +114,8 @@ def main() -> None:
         deq_u, deq_memory_seq = joint_star.chunk(2, dim=-1)
         torchdeq_u_max_abs = float((deq_u - lowest_u).abs().max().detach().cpu())
         torchdeq_memory_max_abs = float((deq_memory_seq - lowest_memory_seq).abs().max().detach().cpu())
+        z_star = proposal + lowest_u
+        logits = model.lm_head(model.final_norm(z_star))
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -157,6 +159,7 @@ def main() -> None:
         "proposal_mlp_2_weight": write_f32(out_dir / "weight_proposal_mlp_2.f32", p.mlp[2].weight),
         "proposal_mlp_2_bias": write_f32(out_dir / "bias_proposal_mlp_2.f32", p.mlp[2].bias),
         "proposal_out_norm_weight": write_f32(out_dir / "weight_proposal_out_norm.f32", p.out_norm.weight),
+        "final_norm_weight": write_f32(out_dir / "weight_final_norm.f32", model.final_norm.weight),
         "norm_u_weight": write_f32(out_dir / "weight_norm_u.f32", core.norm_u.weight),
         "norm_p_weight": write_f32(out_dir / "weight_norm_p.f32", core.norm_p.weight),
         "norm_x_weight": write_f32(out_dir / "weight_norm_x.f32", core.norm_x.weight),
@@ -198,6 +201,8 @@ def main() -> None:
         "x": write_f32(out_dir / "ref_x.f32", x),
         "proposal": write_f32(out_dir / "ref_proposal.f32", proposal),
         "context": write_f32(out_dir / "ref_context.f32", context),
+        "z_star": write_f32(out_dir / "ref_z_star.f32", z_star),
+        "logits": write_f32(out_dir / "ref_logits.f32", logits),
         "u_star": write_f32(out_dir / "ref_u_star.f32", lowest_u),
         "memory_seq_star": write_f32(out_dir / "ref_memory_seq_star.f32", lowest_memory_seq),
         "memory_state_out": write_f32(out_dir / "ref_memory_state_out.f32", lowest_memory_seq[:, -1, :]),

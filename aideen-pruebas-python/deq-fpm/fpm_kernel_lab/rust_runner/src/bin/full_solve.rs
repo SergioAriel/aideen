@@ -74,6 +74,15 @@ struct ProposalShape {
     _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LogitsShape {
+    batch_size: u32,
+    seq_len: u32,
+    d_model: u32,
+    vocab_size: u32,
+}
+
 #[derive(Debug, Deserialize)]
 struct TensorEntry {
     file: String,
@@ -197,7 +206,11 @@ fn load_fixture(dir: &Path) -> Result<Fixture> {
         "embedding_weight",
         &[vocab, d],
     )?;
-    for key in ["proposal_norm_weight", "proposal_out_norm_weight"] {
+    for key in [
+        "proposal_norm_weight",
+        "proposal_out_norm_weight",
+        "final_norm_weight",
+    ] {
         expect_shape(get(&manifest.weights, key)?, key, &[d])?;
     }
     expect_shape(
@@ -300,9 +313,21 @@ fn load_fixture(dir: &Path) -> Result<Fixture> {
     for key in ["memory_write_scale_logit", "lambda_logit", "scale_logit"] {
         expect_shape(get(&manifest.weights, key)?, key, &[1])?;
     }
-    for key in ["x", "proposal", "context", "u_star", "memory_seq_star"] {
+    for key in [
+        "x",
+        "proposal",
+        "context",
+        "z_star",
+        "u_star",
+        "memory_seq_star",
+    ] {
         expect_shape(get(&manifest.reference, key)?, key, &[b, t, d])?;
     }
+    expect_shape(
+        get(&manifest.reference, "logits")?,
+        "logits",
+        &[b, t, vocab],
+    )?;
 
     let mut tensors = HashMap::new();
     for (key, entry) in manifest
@@ -380,6 +405,21 @@ fn pack_proposal_weights(f: &Fixture) -> Vec<f32> {
     ] {
         v.extend(&f.tensors[key]);
     }
+    v
+}
+
+fn pack_logits_inputs(f: &Fixture) -> Vec<f32> {
+    let n3 = f.manifest.meta.batch_size * f.manifest.meta.seq_len * f.manifest.meta.d_model;
+    let mut v = Vec::new();
+    v.extend(std::iter::repeat(0.0).take(n3));
+    v.extend(std::iter::repeat(0.0).take(n3));
+    v
+}
+
+fn pack_logits_weights(f: &Fixture) -> Vec<f32> {
+    let mut v = Vec::new();
+    v.extend(&f.tensors["final_norm_weight"]);
+    v.extend(&f.tensors["embedding_weight"]);
     v
 }
 
@@ -544,7 +584,15 @@ fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
 async fn run_wgpu(
     f: &Fixture,
     repeat: usize,
-) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+) -> Result<(
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+)> {
     let b = u32::try_from(f.manifest.meta.batch_size).context("batch u32")?;
     let t = u32::try_from(f.manifest.meta.seq_len).context("seq u32")?;
     let d = u32::try_from(f.manifest.meta.d_model).context("d u32")?;
@@ -623,6 +671,12 @@ async fn run_wgpu(
         d_model: d,
         _pad0: 0,
     };
+    let logits_shape = LogitsShape {
+        batch_size: b,
+        seq_len: t,
+        d_model: d,
+        vocab_size: vocab,
+    };
     let proposal_shape = ProposalShape {
         batch_size: b,
         seq_len: t,
@@ -640,12 +694,16 @@ async fn run_wgpu(
     let context_weights = pack_context_weights(f);
     let proposal_inputs = pack_proposal_inputs(f);
     let proposal_weights = pack_proposal_weights(f);
+    let logits_inputs = pack_logits_inputs(f);
+    let logits_weights = pack_logits_weights(f);
     let memory_scratch = vec![0.0f32; 5 * n3];
     let memory_outputs = vec![0.0f32; 2 * n3];
     let context_scratch = vec![0.0f32; 7 * n3];
     let context_outputs = vec![0.0f32; n3];
     let proposal_scratch = vec![0.0f32; 4 * n3 + nh3];
     let proposal_outputs = vec![0.0f32; 2 * n3];
+    let logits_scratch = vec![0.0f32; 2 * n3];
+    let logits_outputs = vec![0.0f32; (b * t * vocab) as usize];
     let core_inputs = pack_core_inputs_with_zero_memory(f);
     let core_weights = pack_core_weights(f);
     let core_scratch_len = checked_product(&[8, n3], "8*n3")?
@@ -688,6 +746,11 @@ async fn run_wgpu(
     let proposal_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("proposal-shape"),
         contents: bytemuck::bytes_of(&proposal_shape),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let logits_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("logits-shape"),
+        contents: bytemuck::bytes_of(&logits_shape),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let context_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -750,6 +813,26 @@ async fn run_wgpu(
         contents: bytemuck::cast_slice(&proposal_outputs),
         usage: storage_usage,
     });
+    let logits_inputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("logits-inputs"),
+        contents: bytemuck::cast_slice(&logits_inputs),
+        usage: storage_usage,
+    });
+    let logits_weights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("logits-weights"),
+        contents: bytemuck::cast_slice(&logits_weights),
+        usage: storage_usage,
+    });
+    let logits_scratch_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("logits-scratch"),
+        contents: bytemuck::cast_slice(&logits_scratch),
+        usage: storage_usage,
+    });
+    let logits_outputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("logits-outputs"),
+        contents: bytemuck::cast_slice(&logits_outputs),
+        usage: storage_usage,
+    });
     let memory_outputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("memory-outputs"),
         contents: bytemuck::cast_slice(&memory_outputs),
@@ -800,17 +883,22 @@ async fn run_wgpu(
     let core_shape_bytes = std::mem::size_of::<CoreShape>() as u64;
     let context_shape_bytes = std::mem::size_of::<ContextShape>() as u64;
     let proposal_shape_bytes = std::mem::size_of::<ProposalShape>() as u64;
+    let logits_shape_bytes = std::mem::size_of::<LogitsShape>() as u64;
     let memory_inputs_bytes = bytes_len_f32(memory_inputs.len(), "memory_inputs")?;
     let memory_weights_bytes = bytes_len_f32(memory_weights.len(), "memory_weights")?;
     let context_inputs_bytes = bytes_len_f32(context_inputs.len(), "context_inputs")?;
     let context_weights_bytes = bytes_len_f32(context_weights.len(), "context_weights")?;
     let proposal_inputs_bytes = bytes_len_f32(proposal_inputs.len(), "proposal_inputs")?;
     let proposal_weights_bytes = bytes_len_f32(proposal_weights.len(), "proposal_weights")?;
+    let logits_inputs_bytes = bytes_len_f32(logits_inputs.len(), "logits_inputs")?;
+    let logits_weights_bytes = bytes_len_f32(logits_weights.len(), "logits_weights")?;
     let memory_scratch_bytes = bytes_len_f32(memory_scratch.len(), "memory_scratch")?;
     let context_scratch_bytes = bytes_len_f32(context_scratch.len(), "context_scratch")?;
     let context_outputs_bytes = bytes_len_f32(context_outputs.len(), "context_outputs")?;
     let proposal_scratch_bytes = bytes_len_f32(proposal_scratch.len(), "proposal_scratch")?;
     let proposal_outputs_bytes = bytes_len_f32(proposal_outputs.len(), "proposal_outputs")?;
+    let logits_scratch_bytes = bytes_len_f32(logits_scratch.len(), "logits_scratch")?;
+    let logits_outputs_bytes = bytes_len_f32(logits_outputs.len(), "logits_outputs")?;
     let memory_outputs_bytes = bytes_len_f32(memory_outputs.len(), "memory_outputs")?;
     let core_inputs_bytes = bytes_len_f32(core_inputs.len(), "core_inputs")?;
     let core_weights_bytes = bytes_len_f32(core_weights.len(), "core_weights")?;
@@ -842,6 +930,10 @@ async fn run_wgpu(
     let proposal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("fpm-proposal"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../../../kernels/fpm_proposal.wgsl").into()),
+    });
+    let logits_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fpm-logits"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../../../kernels/fpm_logits.wgsl").into()),
     });
 
     let make_layout = |label: &str,
@@ -941,6 +1033,14 @@ async fn run_wgpu(
         proposal_scratch_bytes,
         proposal_outputs_bytes,
     )?;
+    let logits_layout = make_layout(
+        "logits-layout",
+        logits_shape_bytes,
+        logits_inputs_bytes,
+        logits_weights_bytes,
+        logits_scratch_bytes,
+        logits_outputs_bytes,
+    )?;
     let memory_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("memory-pipeline-layout"),
         bind_group_layouts: &[&memory_layout],
@@ -959,6 +1059,11 @@ async fn run_wgpu(
     let proposal_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("proposal-pipeline-layout"),
         bind_group_layouts: &[&proposal_layout],
+        push_constant_ranges: &[],
+    });
+    let logits_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("logits-pipeline-layout"),
+        bind_group_layouts: &[&logits_layout],
         push_constant_ranges: &[],
     });
     let solve_shape_bytes = std::mem::size_of::<SolveShape>() as u64;
@@ -1059,6 +1164,14 @@ async fn run_wgpu(
             entry_point: entry,
         })
     };
+    let make_logits_pipeline = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&logits_pipeline_layout),
+            module: &logits_shader,
+            entry_point: entry,
+        })
+    };
     let p_mem_source = make_memory_pipeline("fpm_source_main");
     let p_mem_project = make_memory_pipeline("fpm_project_main");
     let p_mem_scan = make_memory_pipeline("fpm_scan_main");
@@ -1081,6 +1194,8 @@ async fn run_wgpu(
     let p_proposal_mlp0 = make_proposal_pipeline("proposal_mlp0_main");
     let p_proposal_raw = make_proposal_pipeline("proposal_raw_main");
     let p_proposal_out = make_proposal_pipeline("proposal_out_main");
+    let p_logits_norm = make_logits_pipeline("logits_norm_main");
+    let p_logits_head = make_logits_pipeline("logits_head_main");
     let p_solve_partial = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("solve_residual_partial_main"),
         layout: Some(&solve_pipeline_layout),
@@ -1204,6 +1319,32 @@ async fn run_wgpu(
             },
         ],
     });
+    let logits_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("logits-bind"),
+        layout: &logits_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: logits_shape_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: logits_inputs_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: logits_weights_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: logits_scratch_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: logits_outputs_buf.as_entire_binding(),
+            },
+        ],
+    });
     let solve_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("solve-bind"),
         layout: &solve_layout,
@@ -1238,6 +1379,7 @@ async fn run_wgpu(
     let proposal_to_memory_dst_offset = bytes_len_f32(n3, "proposal_to_memory_dst_offset")?;
     let proposal_to_core_dst_offset = bytes_len_f32(n3, "proposal_to_core_dst_offset")?;
     let x_to_core_dst_offset = bytes_len_f32(2 * n3, "x_to_core_dst_offset")?;
+    let u_to_logits_dst_offset = bytes_len_f32(n3, "u_to_logits_dst_offset")?;
     let context_to_memory_dst_offset = bytes_len_f32(2 * n3, "context_to_memory_dst_offset")?;
     let context_to_core_dst_offset = bytes_len_f32(3 * n3, "context_to_core_dst_offset")?;
     let memory_read_dst_offset = bytes_len_f32(4 * n3, "memory_read_dst_offset")?;
@@ -1325,6 +1467,17 @@ async fn run_wgpu(
         pass.dispatch_workgroups(b, d.div_ceil(64), 1);
         pass.set_pipeline(&p_context_read);
         pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+    };
+    let dispatch_logits = |encoder: &mut wgpu::CommandEncoder| {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("logits-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &logits_bind, &[]);
+        pass.set_pipeline(&p_logits_norm);
+        pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+        pass.set_pipeline(&p_logits_head);
+        pass.dispatch_workgroups((b * t).div_ceil(8), vocab.div_ceil(8), 1);
     };
     let dispatch_solve = |encoder: &mut wgpu::CommandEncoder| {
         encoder.copy_buffer_to_buffer(
@@ -1436,6 +1589,21 @@ async fn run_wgpu(
                 read_seq_bytes,
             );
         }
+        encoder.copy_buffer_to_buffer(
+            &proposal_outputs_buf,
+            proposal_src_offset,
+            &logits_inputs_buf,
+            0,
+            read_seq_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            &solve_state_buf,
+            lowest_u_src_offset,
+            &logits_inputs_buf,
+            u_to_logits_dst_offset,
+            read_seq_bytes,
+        );
+        dispatch_logits(encoder);
     };
 
     let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1482,6 +1650,18 @@ async fn run_wgpu(
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let z_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("z-staging"),
+        size: n3_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let logits_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("logits-staging"),
+        size: logits_outputs_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let memory_staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lowest-memory-staging"),
         size: n3_bytes,
@@ -1519,17 +1699,29 @@ async fn run_wgpu(
         0,
         context_outputs_bytes,
     );
+    encoder.copy_buffer_to_buffer(&logits_scratch_buf, 0, &z_staging, 0, n3_bytes);
+    encoder.copy_buffer_to_buffer(
+        &logits_outputs_buf,
+        0,
+        &logits_staging,
+        0,
+        logits_outputs_bytes,
+    );
     queue.submit(Some(encoder.finish()));
 
     let core_slice = u_staging.slice(..);
     let memory_slice = memory_staging.slice(..);
     let proposal_slice = proposal_staging.slice(..);
     let context_slice = context_staging.slice(..);
+    let z_slice = z_staging.slice(..);
+    let logits_slice = logits_staging.slice(..);
     let (core_sender, core_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     let (memory_sender, memory_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     let (proposal_sender, proposal_receiver) =
         futures_intrusive::channel::shared::oneshot_channel();
     let (context_sender, context_receiver) = futures_intrusive::channel::shared::oneshot_channel();
+    let (z_sender, z_receiver) = futures_intrusive::channel::shared::oneshot_channel();
+    let (logits_sender, logits_receiver) = futures_intrusive::channel::shared::oneshot_channel();
     core_slice.map_async(wgpu::MapMode::Read, move |v| core_sender.send(v).unwrap());
     memory_slice.map_async(wgpu::MapMode::Read, move |v| memory_sender.send(v).unwrap());
     proposal_slice.map_async(wgpu::MapMode::Read, move |v| {
@@ -1538,6 +1730,8 @@ async fn run_wgpu(
     context_slice.map_async(wgpu::MapMode::Read, move |v| {
         context_sender.send(v).unwrap()
     });
+    z_slice.map_async(wgpu::MapMode::Read, move |v| z_sender.send(v).unwrap());
+    logits_slice.map_async(wgpu::MapMode::Read, move |v| logits_sender.send(v).unwrap());
     device.poll(wgpu::Maintain::Wait);
     core_receiver
         .receive()
@@ -1555,25 +1749,38 @@ async fn run_wgpu(
         .receive()
         .await
         .context("context map receive")??;
+    z_receiver.receive().await.context("z map receive")??;
+    logits_receiver
+        .receive()
+        .await
+        .context("logits map receive")??;
     let core_mapped = core_slice.get_mapped_range();
     let memory_mapped = memory_slice.get_mapped_range();
     let proposal_mapped = proposal_slice.get_mapped_range();
     let context_mapped = context_slice.get_mapped_range();
+    let z_mapped = z_slice.get_mapped_range();
+    let logits_mapped = logits_slice.get_mapped_range();
     let u_star = bytemuck::cast_slice(&core_mapped).to_vec();
     let memory_seq = bytemuck::cast_slice(&memory_mapped).to_vec();
     let proposal_outputs: Vec<f32> = bytemuck::cast_slice(&proposal_mapped).to_vec();
     let context = bytemuck::cast_slice(&context_mapped).to_vec();
+    let z_star = bytemuck::cast_slice(&z_mapped).to_vec();
+    let logits = bytemuck::cast_slice(&logits_mapped).to_vec();
     drop(core_mapped);
     drop(memory_mapped);
     drop(proposal_mapped);
     drop(context_mapped);
+    drop(z_mapped);
+    drop(logits_mapped);
     u_staging.unmap();
     memory_staging.unmap();
     proposal_staging.unmap();
     context_staging.unmap();
+    z_staging.unmap();
+    logits_staging.unmap();
     let x = proposal_outputs[..n3].to_vec();
     let proposal = proposal_outputs[n3..].to_vec();
-    Ok((x, proposal, context, u_star, memory_seq))
+    Ok((x, proposal, context, z_star, logits, u_star, memory_seq))
 }
 
 fn main() -> Result<()> {
@@ -1605,7 +1812,8 @@ fn main() -> Result<()> {
         f.manifest.meta.deq_iters,
         repeat
     );
-    let (x, proposal, context, u_star, memory_seq) = pollster::block_on(run_wgpu(&f, repeat))?;
+    let (x, proposal, context, z_star, logits, u_star, memory_seq) =
+        pollster::block_on(run_wgpu(&f, repeat))?;
     let ok_x = compare("wgpu_x", &x, &f.tensors["x"], 1e-4, 1e-3);
     let ok_p = compare(
         "wgpu_proposal",
@@ -1615,6 +1823,8 @@ fn main() -> Result<()> {
         1e-3,
     );
     let ok_c = compare("wgpu_context", &context, &f.tensors["context"], 1e-4, 1e-3);
+    let ok_z = compare("wgpu_z_star", &z_star, &f.tensors["z_star"], 1e-4, 1e-3);
+    let ok_l = compare("wgpu_logits", &logits, &f.tensors["logits"], 1e-4, 1e-3);
     let ok_u = compare("wgpu_u_star", &u_star, &f.tensors["u_star"], 1e-4, 1e-3);
     let ok_m = compare(
         "wgpu_memory_seq_star",
@@ -1623,7 +1833,7 @@ fn main() -> Result<()> {
         1e-4,
         1e-3,
     );
-    if !(ok_x && ok_p && ok_c && ok_u && ok_m) {
+    if !(ok_x && ok_p && ok_c && ok_z && ok_l && ok_u && ok_m) {
         bail!("full solve validation failed");
     }
     Ok(())

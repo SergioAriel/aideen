@@ -327,8 +327,8 @@ B=8,T=128,D=128,deq_iters=8:
   scope                       = tokens_proposal_context_fixed_point_loop_gpu_wait_no_cpu_copyback
 ```
 
-This still does not include the final `z_star = proposal + u_star`,
-`final_norm`, tied `lm_head`, loss, or optimizer. Those are the next migration
+The full runner now includes the final `z_star = proposal + u_star`,
+`final_norm`, and tied `lm_head` logits path. Loss and optimizer remain the next
 boundaries before any trainer replacement.
 
 ## Logits Head Validation
@@ -361,3 +361,44 @@ B=8,T=128,D=128,V=256:
 The next boundary is integrating logits into the full runner after solve, then
 adding loss metrics. Optimizer/backward remains out of scope until forward
 equivalence is complete.
+
+## Full Tokens-To-Logits Validation
+
+The full runner now validates:
+
+```text
+tokens
+  -> proposal
+  -> context
+  -> fixed-point solve returning lowest_u
+  -> z_star = proposal + lowest_u
+  -> final RMSNorm
+  -> tied lm_head logits
+```
+
+Important: logits use `lowest_u` from solve-control state, not the final
+iteration output, preserving the `torchdeq.eval()` lowest-residual contract.
+
+Latest checks:
+
+```text
+B=2,T=16,D=32,V=256,deq_iters=8:
+  wgpu_x_max_abs              = 0.0
+  wgpu_proposal_max_abs       ~= 4.77e-7
+  wgpu_context_max_abs        ~= 1.30e-8
+  wgpu_z_star_max_abs         ~= 4.77e-7
+  wgpu_logits_max_abs         ~= 4.77e-6
+  wgpu_u_star_max_abs         ~= 7.82e-8
+  wgpu_memory_seq_star_max_abs~= 5.22e-8
+
+B=8,T=128,D=128,V=256,deq_iters=8:
+  wgpu_x_max_abs              = 0.0
+  wgpu_proposal_max_abs       ~= 1.43e-6
+  wgpu_context_max_abs        ~= 2.98e-8
+  wgpu_z_star_max_abs         ~= 1.43e-6
+  wgpu_logits_max_abs         ~= 4.58e-5
+  wgpu_u_star_max_abs         ~= 1.79e-7
+  wgpu_memory_seq_star_max_abs~= 1.34e-7
+  avg integrated dispatch     ~= 105.87 ms
+  scope                       = tokens_proposal_context_fixed_point_loop_gpu_wait_no_cpu_copyback
+```
