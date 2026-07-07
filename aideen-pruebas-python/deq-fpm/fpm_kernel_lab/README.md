@@ -362,6 +362,34 @@ The next boundary is integrating logits into the full runner after solve, then
 adding loss metrics. Optimizer/backward remains out of scope until forward
 equivalence is complete.
 
+## Cross-Entropy Loss Validation
+
+The loss runner validates stable next-token cross entropy:
+
+```text
+logits, targets
+  -> per-token loss = logsumexp(logits_t) - logits_t[target_t]
+  -> mean loss
+```
+
+Latest checks:
+
+```text
+B=2,T=16,V=256:
+  wgpu_loss_per_token_max_abs ~= 1.91e-6
+  wgpu_loss_max_abs           ~= 9.54e-7
+  avg dispatch                ~= 0.69 ms
+
+B=8,T=128,V=256:
+  wgpu_loss_per_token_max_abs ~= 1.91e-6
+  wgpu_loss_max_abs           ~= 1.91e-6
+  avg dispatch                ~= 0.78 ms
+  scope                       = loss_gpu_wait_no_copyback
+```
+
+The next boundary is integrating loss into the full tokens-to-logits runner.
+Backward/optimizer are still intentionally excluded.
+
 ## Full Tokens-To-Logits Validation
 
 The full runner now validates:
