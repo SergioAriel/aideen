@@ -66,6 +66,7 @@ def main() -> None:
     boundary = module.MemoryState(state=memory_boundary)
 
     with torch.no_grad():
+        memory_read, memory_seq_from_scan, _ = core.memory_scan(u, proposal, context, boundary)
         u_next, memory_seq = core(u, proposal, x, precomputed_context=context, memory_boundary=boundary)
 
     out_dir = args.out_dir
@@ -96,6 +97,7 @@ def main() -> None:
         "proposal": write_f32(out_dir / "input_proposal.f32", proposal),
         "x": write_f32(out_dir / "input_x.f32", x),
         "context": write_f32(out_dir / "input_context.f32", context),
+        "memory_read": write_f32(out_dir / "input_memory_read.f32", memory_read),
         "memory_boundary": write_f32(out_dir / "input_memory_boundary.f32", memory_boundary),
     }
     manifest["weights"] = {
@@ -128,6 +130,7 @@ def main() -> None:
     manifest["reference"] = {
         "u_next": write_f32(out_dir / "ref_u_next.f32", u_next),
         "memory_seq": write_f32(out_dir / "ref_memory_seq.f32", memory_seq),
+        "memory_read": write_f32(out_dir / "ref_memory_read.f32", memory_read),
         "memory_state_out": write_f32(out_dir / "ref_memory_state_out.f32", memory_seq[:, -1, :]),
     }
 
