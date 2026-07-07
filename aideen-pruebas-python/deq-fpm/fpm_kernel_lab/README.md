@@ -529,6 +529,54 @@ ift_picard  # implicit/Picard adjoint, changes training math and needs runs
 Do not swap `phantom_1` for `ift_picard` during migration. That would be an
 architecture/training-dynamics experiment, not a faithful Rust/WGSL port.
 
+`full_solve` exposes this distinction explicitly:
+
+```bash
+cargo run --bin full_solve -- ../fixtures/full_mode --backward-mode eval
+cargo run --bin full_solve -- ../fixtures/full_mode --backward-mode phantom_1
+cargo run --bin full_solve -- ../fixtures/full_mode --backward-mode phantom_k --phantom-steps 2
+```
+
+When `backward_mode != eval`, the runner compares against fixture references
+prefixed with `train_`:
+
+```text
+train_z_star
+train_logits
+train_loss_per_token
+train_loss
+train_u_star
+train_memory_seq_star
+```
+
+The fixture `phantom_steps` metadata must match the requested `--phantom-steps`.
+This prevents validating a `phantom_k` runner against a fixture generated with a
+different unroll count.
+
+Current validation:
+
+```text
+B=2,T=16,D=32,V=256,phantom_1:
+  train_z_star max_abs          ~= 4.77e-7
+  train_logits max_abs          ~= 5.72e-6
+  train_loss_per_token max_abs  ~= 7.63e-6
+  train_loss max_abs            ~= 1.91e-6
+  train_u_star max_abs          ~= 8.94e-8
+  train_memory_seq_star max_abs ~= 4.47e-8
+
+B=2,T=16,D=32,V=256,phantom_k,k=2:
+  train_z_star max_abs          ~= 4.77e-7
+  train_logits max_abs          ~= 5.72e-6
+  train_loss_per_token max_abs  ~= 7.63e-6
+  train_loss max_abs            ~= 3.81e-6
+  train_u_star max_abs          ~= 9.69e-8
+  train_memory_seq_star max_abs ~= 5.87e-8
+```
+
+`ift_picard` is recognized by the runner but intentionally errors until the
+actual implicit-adjoint kernels exist. Treating it as `phantom_1` would hide a
+training-math change.
+
 ## Full Forward Matrix
 
 `run_full_forward_matrix.py` consolidates the integrated forward contract across

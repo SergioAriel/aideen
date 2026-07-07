@@ -52,7 +52,10 @@ def main() -> None:
     parser.add_argument("--deq-tol", type=float, default=1.0e-4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--boundary-mode", choices=("random", "zero"), default="random")
+    parser.add_argument("--phantom-steps", type=int, default=1)
     args = parser.parse_args()
+    if args.phantom_steps < 1:
+        raise SystemExit("--phantom-steps must be >= 1")
 
     model_file = args.model_file or (Path(__file__).resolve().parent.parent / "aideen-memory-deq.py")
     module = load_model_module(model_file.resolve())
@@ -124,13 +127,16 @@ def main() -> None:
             reduction="none",
         ).reshape(b, t)
         loss = loss_per_token.mean().reshape(1)
-        train_u_star, train_memory_seq = core(
-            lowest_u,
-            proposal,
-            x,
-            precomputed_context=context,
-            memory_boundary=boundary,
-        )
+        train_u_star = lowest_u
+        train_memory_seq = lowest_memory_seq
+        for _ in range(args.phantom_steps):
+            train_u_star, train_memory_seq = core(
+                train_u_star,
+                proposal,
+                x,
+                precomputed_context=context,
+                memory_boundary=boundary,
+            )
         train_z_star = proposal + train_u_star
         train_logits = model.lm_head(model.final_norm(train_z_star))
         train_loss_per_token = torch.nn.functional.cross_entropy(
@@ -162,6 +168,7 @@ def main() -> None:
             "memory_decay_max": cfg.memory_decay_max,
             "boundary_mode": args.boundary_mode,
             "solver_return": "lowest_abs_per_batch",
+            "phantom_steps": args.phantom_steps,
             "manual_final_step": final_step,
         },
         "inputs": {

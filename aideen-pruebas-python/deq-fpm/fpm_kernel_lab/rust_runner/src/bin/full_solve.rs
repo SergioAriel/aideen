@@ -115,6 +115,7 @@ struct Meta {
     memory_decay_min: f32,
     memory_decay_max: f32,
     seed: u64,
+    phantom_steps: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +129,26 @@ struct Manifest {
 struct Fixture {
     manifest: Manifest,
     tensors: HashMap<String, Vec<f32>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackwardMode {
+    Eval,
+    Phantom1,
+    PhantomK,
+    IftPicard,
+}
+
+impl BackwardMode {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "eval" => Ok(Self::Eval),
+            "phantom_1" => Ok(Self::Phantom1),
+            "phantom_k" => Ok(Self::PhantomK),
+            "ift_picard" => Ok(Self::IftPicard),
+            _ => bail!("unknown --backward-mode {value}"),
+        }
+    }
 }
 
 fn elem_count(shape: &[usize]) -> usize {
@@ -344,6 +365,20 @@ fn load_fixture(dir: &Path) -> Result<Fixture> {
         &[b, t],
     )?;
     expect_shape(get(&manifest.reference, "loss")?, "loss", &[1])?;
+    for key in ["train_u_star", "train_memory_seq_star", "train_z_star"] {
+        if let Some(entry) = manifest.reference.get(key) {
+            expect_shape(entry, key, &[b, t, d])?;
+        }
+    }
+    if let Some(entry) = manifest.reference.get("train_logits") {
+        expect_shape(entry, "train_logits", &[b, t, vocab])?;
+    }
+    if let Some(entry) = manifest.reference.get("train_loss_per_token") {
+        expect_shape(entry, "train_loss_per_token", &[b, t])?;
+    }
+    if let Some(entry) = manifest.reference.get("train_loss") {
+        expect_shape(entry, "train_loss", &[1])?;
+    }
 
     let mut tensors = HashMap::new();
     for (key, entry) in manifest
@@ -609,6 +644,8 @@ fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
 async fn run_wgpu(
     f: &Fixture,
     repeat: usize,
+    backward_mode: BackwardMode,
+    phantom_steps: usize,
 ) -> Result<(
     Vec<f32>,
     Vec<f32>,
@@ -636,6 +673,15 @@ async fn run_wgpu(
     let n3 = (b * t * d) as usize;
     let nh3 = (b * t * h) as usize;
     let nbd = (b * d) as usize;
+    if backward_mode == BackwardMode::IftPicard {
+        bail!("--backward-mode ift_picard is reserved for the future adjoint implementation; it is not a faithful migration of the current Python lab default");
+    }
+    let effective_phantom_steps = match backward_mode {
+        BackwardMode::Eval => 0,
+        BackwardMode::Phantom1 => 1,
+        BackwardMode::PhantomK => phantom_steps.max(1),
+        BackwardMode::IftPicard => unreachable!(),
+    };
 
     let instance = wgpu::Instance::default();
     let adapter = instance
@@ -1773,6 +1819,64 @@ async fn run_wgpu(
             logits_outputs_bytes,
         );
         dispatch_loss(encoder);
+        if effective_phantom_steps > 0 {
+            encoder.copy_buffer_to_buffer(
+                &solve_state_buf,
+                lowest_u_src_offset,
+                &memory_inputs_buf,
+                0,
+                read_seq_bytes,
+            );
+            encoder.copy_buffer_to_buffer(
+                &solve_state_buf,
+                lowest_u_src_offset,
+                &core_inputs_buf,
+                0,
+                read_seq_bytes,
+            );
+            for step in 0..effective_phantom_steps {
+                dispatch_single_step(encoder);
+                if step + 1 < effective_phantom_steps {
+                    encoder.copy_buffer_to_buffer(
+                        &core_outputs_buf,
+                        0,
+                        &memory_inputs_buf,
+                        0,
+                        read_seq_bytes,
+                    );
+                    encoder.copy_buffer_to_buffer(
+                        &core_outputs_buf,
+                        0,
+                        &core_inputs_buf,
+                        0,
+                        read_seq_bytes,
+                    );
+                }
+            }
+            encoder.copy_buffer_to_buffer(
+                &proposal_outputs_buf,
+                proposal_src_offset,
+                &logits_inputs_buf,
+                0,
+                read_seq_bytes,
+            );
+            encoder.copy_buffer_to_buffer(
+                &core_outputs_buf,
+                0,
+                &logits_inputs_buf,
+                u_to_logits_dst_offset,
+                read_seq_bytes,
+            );
+            dispatch_logits(encoder);
+            encoder.copy_buffer_to_buffer(
+                &logits_outputs_buf,
+                0,
+                &loss_inputs_buf,
+                0,
+                logits_outputs_bytes,
+            );
+            dispatch_loss(encoder);
+        }
     };
 
     let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1846,20 +1950,25 @@ async fn run_wgpu(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("copyback"),
     });
-    encoder.copy_buffer_to_buffer(
-        &solve_state_buf,
-        lowest_u_src_offset,
-        &u_staging,
-        0,
-        n3_bytes,
-    );
-    encoder.copy_buffer_to_buffer(
-        &solve_state_buf,
-        lowest_memory_src_offset,
-        &memory_staging,
-        0,
-        n3_bytes,
-    );
+    if effective_phantom_steps > 0 {
+        encoder.copy_buffer_to_buffer(&core_outputs_buf, 0, &u_staging, 0, n3_bytes);
+        encoder.copy_buffer_to_buffer(&memory_outputs_buf, 0, &memory_staging, 0, n3_bytes);
+    } else {
+        encoder.copy_buffer_to_buffer(
+            &solve_state_buf,
+            lowest_u_src_offset,
+            &u_staging,
+            0,
+            n3_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            &solve_state_buf,
+            lowest_memory_src_offset,
+            &memory_staging,
+            0,
+            n3_bytes,
+        );
+    }
     encoder.copy_buffer_to_buffer(
         &proposal_outputs_buf,
         0,
@@ -1990,6 +2099,8 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "../fixtures/fpm_deq_solve".into()),
     );
     let mut repeat = 3usize;
+    let mut backward_mode = BackwardMode::Eval;
+    let mut phantom_steps = 1usize;
     while let Some(arg) = args.next() {
         if arg == "--repeat" {
             repeat = args
@@ -1997,23 +2108,50 @@ fn main() -> Result<()> {
                 .context("--repeat requires value")?
                 .parse()
                 .context("invalid repeat")?;
+        } else if arg == "--backward-mode" {
+            backward_mode =
+                BackwardMode::parse(&args.next().context("--backward-mode requires value")?)?;
+        } else if arg == "--phantom-steps" {
+            phantom_steps = args
+                .next()
+                .context("--phantom-steps requires value")?
+                .parse()
+                .context("invalid phantom steps")?;
+            if phantom_steps < 1 {
+                bail!("--phantom-steps must be >= 1");
+            }
         } else {
             bail!("unknown argument {arg}");
         }
     }
+    if backward_mode == BackwardMode::Phantom1 {
+        phantom_steps = 1;
+    }
     let f = load_fixture(&fixture_dir)?;
+    if backward_mode != BackwardMode::Eval {
+        let fixture_phantom_steps = f.manifest.meta.phantom_steps.unwrap_or(1);
+        if fixture_phantom_steps != phantom_steps {
+            bail!(
+                "fixture phantom_steps={} does not match requested phantom_steps={}",
+                fixture_phantom_steps,
+                phantom_steps
+            );
+        }
+    }
     println!(
-        "full_solve_runner fixture={} seed={} batch={} seq_len={} d_model={} deq_iters={} repeat={}",
+        "full_solve_runner fixture={} seed={} batch={} seq_len={} d_model={} deq_iters={} repeat={} backward_mode={:?} phantom_steps={}",
         fixture_dir.display(),
         f.manifest.meta.seed,
         f.manifest.meta.batch_size,
         f.manifest.meta.seq_len,
         f.manifest.meta.d_model,
         f.manifest.meta.deq_iters,
-        repeat
+        repeat,
+        backward_mode,
+        phantom_steps
     );
     let (x, proposal, context, z_star, logits, loss_per_token, loss, u_star, memory_seq) =
-        pollster::block_on(run_wgpu(&f, repeat))?;
+        pollster::block_on(run_wgpu(&f, repeat, backward_mode, phantom_steps))?;
     let ok_x = compare("wgpu_x", &x, &f.tensors["x"], 1e-4, 1e-3);
     let ok_p = compare(
         "wgpu_proposal",
@@ -2023,21 +2161,49 @@ fn main() -> Result<()> {
         1e-3,
     );
     let ok_c = compare("wgpu_context", &context, &f.tensors["context"], 1e-4, 1e-3);
-    let ok_z = compare("wgpu_z_star", &z_star, &f.tensors["z_star"], 1e-4, 1e-3);
-    let ok_l = compare("wgpu_logits", &logits, &f.tensors["logits"], 1e-4, 1e-3);
+    let train_mode = backward_mode != BackwardMode::Eval;
+    let (z_ref, logits_ref, loss_pt_ref, loss_ref, u_ref, memory_ref) = if train_mode {
+        (
+            "train_z_star",
+            "train_logits",
+            "train_loss_per_token",
+            "train_loss",
+            "train_u_star",
+            "train_memory_seq_star",
+        )
+    } else {
+        (
+            "z_star",
+            "logits",
+            "loss_per_token",
+            "loss",
+            "u_star",
+            "memory_seq_star",
+        )
+    };
+    for key in [z_ref, logits_ref, loss_pt_ref, loss_ref, u_ref, memory_ref] {
+        if !f.tensors.contains_key(key) {
+            bail!(
+                "fixture missing reference {key} for backward_mode={:?}",
+                backward_mode
+            );
+        }
+    }
+    let ok_z = compare("wgpu_z_star", &z_star, &f.tensors[z_ref], 1e-4, 1e-3);
+    let ok_l = compare("wgpu_logits", &logits, &f.tensors[logits_ref], 1e-4, 1e-3);
     let ok_loss_pt = compare(
         "wgpu_loss_per_token",
         &loss_per_token,
-        &f.tensors["loss_per_token"],
+        &f.tensors[loss_pt_ref],
         1e-4,
         1e-3,
     );
-    let ok_loss = compare("wgpu_loss", &loss, &f.tensors["loss"], 1e-4, 1e-3);
-    let ok_u = compare("wgpu_u_star", &u_star, &f.tensors["u_star"], 1e-4, 1e-3);
+    let ok_loss = compare("wgpu_loss", &loss, &f.tensors[loss_ref], 1e-4, 1e-3);
+    let ok_u = compare("wgpu_u_star", &u_star, &f.tensors[u_ref], 1e-4, 1e-3);
     let ok_m = compare(
         "wgpu_memory_seq_star",
         &memory_seq,
-        &f.tensors["memory_seq_star"],
+        &f.tensors[memory_ref],
         1e-4,
         1e-3,
     );
