@@ -292,3 +292,41 @@ tokens -> proposal -> context -> fixed-point solve
 
 The next integration boundary is to connect `proposal` outputs to `context` and
 `solve` buffers entirely on GPU.
+
+## Full Tokens-To-Solve Validation
+
+The full solve runner connects the validated kernels without CPU readback:
+
+```text
+tokens
+  -> proposal WGSL
+  -> GPU-to-GPU copies into context/core/memory inputs
+  -> context WGSL
+  -> GPU-to-GPU copies into core/memory context slots
+  -> memory scan + core refine + solve control WGSL
+  -> lowest-residual u_star, memory_seq_star
+```
+
+Latest checks:
+
+```text
+B=2,T=16,D=32,deq_iters=8:
+  wgpu_x_max_abs              = 0.0
+  wgpu_proposal_max_abs       ~= 4.77e-7
+  wgpu_context_max_abs        ~= 1.30e-8
+  wgpu_u_star_max_abs         ~= 7.82e-8
+  wgpu_memory_seq_star_max_abs~= 5.22e-8
+
+B=8,T=128,D=128,deq_iters=8:
+  wgpu_x_max_abs              = 0.0
+  wgpu_proposal_max_abs       ~= 1.43e-6
+  wgpu_context_max_abs        ~= 2.98e-8
+  wgpu_u_star_max_abs         ~= 1.79e-7
+  wgpu_memory_seq_star_max_abs~= 1.34e-7
+  avg integrated dispatch     ~= 154.09 ms
+  scope                       = tokens_proposal_context_fixed_point_loop_gpu_wait_no_cpu_copyback
+```
+
+This still does not include the final `z_star = proposal + u_star`,
+`final_norm`, tied `lm_head`, loss, or optimizer. Those are the next migration
+boundaries before any trainer replacement.
