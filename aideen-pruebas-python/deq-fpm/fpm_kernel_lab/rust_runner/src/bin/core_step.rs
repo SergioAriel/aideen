@@ -1,0 +1,874 @@
+use anyhow::{bail, Context, Result};
+use bytemuck::{Pod, Zeroable};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MemoryShape {
+    batch_size: u32,
+    seq_len: u32,
+    d_model: u32,
+    _pad0: u32,
+    memory_scale: f32,
+    decay_min: f32,
+    decay_max: f32,
+    write_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CoreShape {
+    batch_size: u32,
+    seq_len: u32,
+    d_model: u32,
+    hidden_dim: u32,
+    kernel_size: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    deq_beta: f32,
+    refine_scale_range: f32,
+    _pad3: f32,
+    _pad4: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct TensorEntry {
+    file: String,
+    shape: Vec<usize>,
+    dtype: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Meta {
+    batch_size: usize,
+    seq_len: usize,
+    d_model: usize,
+    mlp_mult: usize,
+    refine_kernel_size: usize,
+    deq_beta: f32,
+    refine_scale_range: f32,
+    memory_scale: f32,
+    memory_decay_min: f32,
+    memory_decay_max: f32,
+    seed: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    meta: Meta,
+    inputs: HashMap<String, TensorEntry>,
+    weights: HashMap<String, TensorEntry>,
+    reference: HashMap<String, TensorEntry>,
+}
+
+struct Fixture {
+    manifest: Manifest,
+    tensors: HashMap<String, Vec<f32>>,
+}
+
+fn elem_count(shape: &[usize]) -> usize {
+    shape.iter().product()
+}
+
+fn get<'a>(map: &'a HashMap<String, TensorEntry>, key: &str) -> Result<&'a TensorEntry> {
+    map.get(key).with_context(|| format!("missing {key}"))
+}
+
+fn expect_shape(entry: &TensorEntry, key: &str, expected: &[usize]) -> Result<()> {
+    if entry.shape != expected {
+        bail!(
+            "{key} shape mismatch: expected {:?}, got {:?}",
+            expected,
+            entry.shape
+        );
+    }
+    Ok(())
+}
+
+fn load_f32(dir: &Path, entry: &TensorEntry) -> Result<Vec<f32>> {
+    if entry.dtype != "f32" {
+        bail!("unsupported dtype {}", entry.dtype);
+    }
+    let bytes = fs::read(dir.join(&entry.file)).with_context(|| format!("read {}", entry.file))?;
+    if bytes.len() % 4 != 0 {
+        bail!("bad f32 byte len for {}", entry.file);
+    }
+    let out: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if out.len() != elem_count(&entry.shape) {
+        bail!("shape mismatch for {}", entry.file);
+    }
+    Ok(out)
+}
+
+fn checked_product(values: &[usize], name: &str) -> Result<usize> {
+    values.iter().try_fold(1usize, |acc, v| {
+        acc.checked_mul(*v)
+            .with_context(|| format!("{name} overflows usize"))
+    })
+}
+
+fn bytes_len_f32(len: usize, name: &str) -> Result<u64> {
+    u64::try_from(
+        len.checked_mul(4)
+            .with_context(|| format!("{name} bytes overflow"))?,
+    )
+    .context("u64 bytes")
+}
+
+fn binding_size(bytes: u64, name: &str) -> Result<NonZeroU64> {
+    NonZeroU64::new(bytes).with_context(|| format!("{name} binding size is zero"))
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn load_fixture(dir: &Path) -> Result<Fixture> {
+    let manifest: Manifest = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
+    let b = manifest.meta.batch_size;
+    let t = manifest.meta.seq_len;
+    let d = manifest.meta.d_model;
+    let hidden = manifest.meta.mlp_mult * d;
+    if b == 0 || t == 0 || d == 0 {
+        bail!("batch_size, seq_len, and d_model must be non-zero");
+    }
+    checked_product(&[b, t, d], "B*T*D")?;
+    checked_product(&[d, d], "D*D")?;
+
+    for key in ["u", "proposal", "x", "context", "memory_boundary"] {
+        let expected = if key == "memory_boundary" {
+            vec![b, d]
+        } else {
+            vec![b, t, d]
+        };
+        expect_shape(get(&manifest.inputs, key)?, key, &expected)?;
+    }
+    for key in [
+        "memory_key_weight",
+        "memory_value_weight",
+        "memory_decay_weight",
+        "memory_gate_weight",
+        "memory_out_weight",
+        "u_proj_weight",
+        "p_proj_weight",
+        "x_proj_weight",
+        "dynamic_channel_scale_weight",
+    ] {
+        expect_shape(get(&manifest.weights, key)?, key, &[d, d])?;
+    }
+    for key in [
+        "memory_gate_bias",
+        "norm_mem_weight",
+        "norm_u_weight",
+        "norm_p_weight",
+        "norm_x_weight",
+        "dynamic_channel_scale_bias",
+    ] {
+        expect_shape(get(&manifest.weights, key)?, key, &[d])?;
+    }
+    expect_shape(
+        get(&manifest.weights, "u_conv_weight")?,
+        "u_conv_weight",
+        &[d, 1, manifest.meta.refine_kernel_size],
+    )?;
+    expect_shape(
+        get(&manifest.weights, "refine_mlp_0_weight")?,
+        "refine_mlp_0_weight",
+        &[hidden, d],
+    )?;
+    expect_shape(
+        get(&manifest.weights, "refine_mlp_0_bias")?,
+        "refine_mlp_0_bias",
+        &[hidden],
+    )?;
+    expect_shape(
+        get(&manifest.weights, "refine_mlp_2_weight")?,
+        "refine_mlp_2_weight",
+        &[d, hidden],
+    )?;
+    expect_shape(
+        get(&manifest.weights, "refine_mlp_2_bias")?,
+        "refine_mlp_2_bias",
+        &[d],
+    )?;
+    for key in ["memory_write_scale_logit", "lambda_logit", "scale_logit"] {
+        expect_shape(get(&manifest.weights, key)?, key, &[1])?;
+    }
+    for key in ["u_next", "memory_seq", "memory_read"] {
+        expect_shape(get(&manifest.reference, key)?, key, &[b, t, d])?;
+    }
+
+    let mut tensors = HashMap::new();
+    for (key, entry) in manifest
+        .inputs
+        .iter()
+        .chain(manifest.weights.iter())
+        .chain(manifest.reference.iter())
+    {
+        tensors.insert(key.clone(), load_f32(dir, entry)?);
+    }
+    Ok(Fixture { manifest, tensors })
+}
+
+fn pack_memory_inputs(f: &Fixture) -> Vec<f32> {
+    let mut v = Vec::new();
+    for key in ["u", "proposal", "context", "memory_boundary"] {
+        v.extend(&f.tensors[key]);
+    }
+    v
+}
+
+fn pack_memory_weights(f: &Fixture) -> Vec<f32> {
+    let mut v = Vec::new();
+    for key in [
+        "memory_key_weight",
+        "memory_value_weight",
+        "memory_decay_weight",
+        "memory_gate_weight",
+        "memory_gate_bias",
+        "memory_out_weight",
+        "norm_mem_weight",
+    ] {
+        v.extend(&f.tensors[key]);
+    }
+    v
+}
+
+fn pack_core_inputs_with_zero_memory(f: &Fixture) -> Vec<f32> {
+    let n3 = f.manifest.meta.batch_size * f.manifest.meta.seq_len * f.manifest.meta.d_model;
+    let mut v = Vec::new();
+    for key in ["u", "proposal", "x", "context"] {
+        v.extend(&f.tensors[key]);
+    }
+    v.extend(std::iter::repeat(0.0).take(n3));
+    v
+}
+
+fn pack_core_weights(f: &Fixture) -> Vec<f32> {
+    let mut v = Vec::new();
+    for key in [
+        "norm_u_weight",
+        "norm_p_weight",
+        "norm_x_weight",
+        "u_conv_weight",
+        "u_proj_weight",
+        "p_proj_weight",
+        "x_proj_weight",
+        "refine_mlp_0_weight",
+        "refine_mlp_0_bias",
+        "refine_mlp_2_weight",
+        "refine_mlp_2_bias",
+        "lambda_logit",
+        "scale_logit",
+        "dynamic_channel_scale_weight",
+        "dynamic_channel_scale_bias",
+    ] {
+        v.extend(&f.tensors[key]);
+    }
+    v
+}
+
+fn compare(name: &str, got: &[f32], reference: &[f32], atol: f32, rtol: f32) -> bool {
+    let mut max = 0.0f32;
+    let mut max_i = 0usize;
+    let mut sum = 0.0f32;
+    let mut ok = true;
+    for (i, (a, b)) in got.iter().zip(reference).enumerate() {
+        let d = *a - *b;
+        let ad = d.abs();
+        if ad > max {
+            max = ad;
+            max_i = i;
+        }
+        sum += d * d;
+        ok &= ad <= atol + rtol * b.abs();
+    }
+    println!(
+        "{name}_ok={} {name}_max_abs={:.8e} {name}_rms={:.8e} {name}_max_index={}",
+        ok as u8,
+        max,
+        (sum / got.len().max(1) as f32).sqrt(),
+        max_i
+    );
+    ok
+}
+
+fn validate_wgpu_shape(f: &Fixture, limits: &wgpu::Limits) -> Result<()> {
+    let b = f.manifest.meta.batch_size;
+    let t = f.manifest.meta.seq_len;
+    let d = f.manifest.meta.d_model;
+    let h = f.manifest.meta.mlp_mult * d;
+    let n3 = checked_product(&[b, t, d], "B*T*D")?;
+    let nd2 = checked_product(&[d, d], "D*D")?;
+    for (name, value) in [
+        (
+            "B*T source/core x",
+            checked_product(&[b, t], "B*T")?.div_ceil(8),
+        ),
+        ("D y/8", d.div_ceil(8)),
+        ("D y/64", d.div_ceil(64)),
+        ("H y/8", h.div_ceil(8)),
+    ] {
+        if value > limits.max_compute_workgroups_per_dimension as usize {
+            bail!(
+                "{name}={value} exceeds max_compute_workgroups_per_dimension={}",
+                limits.max_compute_workgroups_per_dimension
+            );
+        }
+    }
+    let storage_limit = limits.max_storage_buffer_binding_size as u64;
+    let memory_inputs = checked_product(&[3, n3], "memory inputs 3*n3")?
+        .checked_add(checked_product(&[b, d], "boundary B*D")?)
+        .context("memory inputs length overflow")?;
+    let memory_weights = checked_product(&[5, nd2], "memory weights 5*D*D")?
+        .checked_add(checked_product(&[2, d], "memory vectors 2*D")?)
+        .context("memory weights length overflow")?;
+    let mlp0 = checked_product(&[h, d], "mlp0")?;
+    let mlp2 = checked_product(&[d, h], "mlp2")?;
+    let dyn_w = checked_product(&[d, d], "dyn")?;
+    let bth = checked_product(&[b, t, h], "B*T*H")?;
+    let core_weights = checked_product(&[4, nd2], "core 4*D*D")?
+        .checked_add(d * f.manifest.meta.refine_kernel_size)
+        .and_then(|v| v.checked_add(mlp0))
+        .and_then(|v| v.checked_add(h))
+        .and_then(|v| v.checked_add(mlp2))
+        .and_then(|v| v.checked_add(d))
+        .and_then(|v| v.checked_add(2))
+        .and_then(|v| v.checked_add(dyn_w))
+        .and_then(|v| v.checked_add(d))
+        .context("core weights length overflow")?;
+    let core_scratch = checked_product(&[8, n3], "8*n3")?
+        .checked_add(checked_product(&[b, d], "B*D")?)
+        .and_then(|v| v.checked_add(bth))
+        .and_then(|v| v.checked_add(n3))
+        .context("core scratch length overflow")?;
+    for (name, len) in [
+        ("memory_inputs", memory_inputs),
+        ("memory_weights", memory_weights),
+        ("memory_scratch", 5 * n3),
+        ("memory_outputs", 2 * n3),
+        ("core_inputs", 5 * n3),
+        ("core_weights", core_weights),
+        ("core_scratch", core_scratch),
+        ("core_outputs", n3),
+    ] {
+        let bytes = bytes_len_f32(len, name)?;
+        if bytes > storage_limit {
+            bail!("{name} buffer {bytes} bytes exceeds max_storage_buffer_binding_size={storage_limit}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_wgpu(f: &Fixture, repeat: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let b = u32::try_from(f.manifest.meta.batch_size).context("batch u32")?;
+    let t = u32::try_from(f.manifest.meta.seq_len).context("seq u32")?;
+    let d = u32::try_from(f.manifest.meta.d_model).context("d u32")?;
+    let h = u32::try_from(f.manifest.meta.mlp_mult * f.manifest.meta.d_model).context("h u32")?;
+    let k = u32::try_from(f.manifest.meta.refine_kernel_size).context("kernel u32")?;
+    let n3 = (b * t * d) as usize;
+    let nh3 = (b * t * h) as usize;
+    let nbd = (b * d) as usize;
+
+    let instance = wgpu::Instance::default();
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        })
+        .await
+        .context("request adapter")?;
+    validate_wgpu_shape(f, &adapter.limits())?;
+    let (device, queue) = adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("fpm-core-step-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+            },
+            None,
+        )
+        .await?;
+
+    let memory_shape = MemoryShape {
+        batch_size: b,
+        seq_len: t,
+        d_model: d,
+        _pad0: 0,
+        memory_scale: f.manifest.meta.memory_scale,
+        decay_min: f.manifest.meta.memory_decay_min,
+        decay_max: f.manifest.meta.memory_decay_max,
+        write_scale: sigmoid(f.tensors["memory_write_scale_logit"][0]),
+    };
+    let core_shape = CoreShape {
+        batch_size: b,
+        seq_len: t,
+        d_model: d,
+        hidden_dim: h,
+        kernel_size: k,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+        deq_beta: f.manifest.meta.deq_beta,
+        refine_scale_range: f.manifest.meta.refine_scale_range,
+        _pad3: 0.0,
+        _pad4: 0.0,
+    };
+
+    let memory_inputs = pack_memory_inputs(f);
+    let memory_weights = pack_memory_weights(f);
+    let memory_scratch = vec![0.0f32; 5 * n3];
+    let memory_outputs = vec![0.0f32; 2 * n3];
+    let core_inputs = pack_core_inputs_with_zero_memory(f);
+    let core_weights = pack_core_weights(f);
+    let core_scratch_len = checked_product(&[8, n3], "8*n3")?
+        .checked_add(nbd)
+        .context("scratch + nbd")?
+        .checked_add(nh3)
+        .context("scratch + nh3")?
+        .checked_add(n3)
+        .context("scratch + raw")?;
+    let core_scratch = vec![0.0f32; core_scratch_len];
+    let core_outputs = vec![0.0f32; n3];
+
+    let storage_usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let memory_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("memory-shape"),
+        contents: bytemuck::bytes_of(&memory_shape),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let core_shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("core-shape"),
+        contents: bytemuck::bytes_of(&core_shape),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let memory_inputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("memory-inputs"),
+        contents: bytemuck::cast_slice(&memory_inputs),
+        usage: storage_usage,
+    });
+    let memory_weights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("memory-weights"),
+        contents: bytemuck::cast_slice(&memory_weights),
+        usage: storage_usage,
+    });
+    let memory_scratch_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("memory-scratch"),
+        contents: bytemuck::cast_slice(&memory_scratch),
+        usage: storage_usage,
+    });
+    let memory_outputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("memory-outputs"),
+        contents: bytemuck::cast_slice(&memory_outputs),
+        usage: storage_usage,
+    });
+    let core_inputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("core-inputs"),
+        contents: bytemuck::cast_slice(&core_inputs),
+        usage: storage_usage,
+    });
+    let core_weights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("core-weights"),
+        contents: bytemuck::cast_slice(&core_weights),
+        usage: storage_usage,
+    });
+    let core_scratch_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("core-scratch"),
+        contents: bytemuck::cast_slice(&core_scratch),
+        usage: storage_usage,
+    });
+    let core_outputs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("core-outputs"),
+        contents: bytemuck::cast_slice(&core_outputs),
+        usage: storage_usage,
+    });
+
+    let memory_shape_bytes = std::mem::size_of::<MemoryShape>() as u64;
+    let core_shape_bytes = std::mem::size_of::<CoreShape>() as u64;
+    let memory_inputs_bytes = bytes_len_f32(memory_inputs.len(), "memory_inputs")?;
+    let memory_weights_bytes = bytes_len_f32(memory_weights.len(), "memory_weights")?;
+    let memory_scratch_bytes = bytes_len_f32(memory_scratch.len(), "memory_scratch")?;
+    let memory_outputs_bytes = bytes_len_f32(memory_outputs.len(), "memory_outputs")?;
+    let core_inputs_bytes = bytes_len_f32(core_inputs.len(), "core_inputs")?;
+    let core_weights_bytes = bytes_len_f32(core_weights.len(), "core_weights")?;
+    let core_scratch_bytes = bytes_len_f32(core_scratch.len(), "core_scratch")?;
+    let core_outputs_bytes = bytes_len_f32(core_outputs.len(), "core_outputs")?;
+
+    let memory_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fpm-memory-scan"),
+        source: wgpu::ShaderSource::Wgsl(
+            include_str!("../../../kernels/fpm_memory_scan.wgsl").into(),
+        ),
+    });
+    let core_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fpm-core-refine"),
+        source: wgpu::ShaderSource::Wgsl(
+            include_str!("../../../kernels/fpm_core_refine.wgsl").into(),
+        ),
+    });
+
+    let make_layout = |label: &str,
+                       shape_bytes: u64,
+                       inputs_bytes: u64,
+                       weights_bytes: u64,
+                       scratch_bytes: u64,
+                       outputs_bytes: u64|
+     -> Result<wgpu::BindGroupLayout> {
+        Ok(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: Some(binding_size(shape_bytes, "shape")?),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: Some(binding_size(inputs_bytes, "inputs")?),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: Some(binding_size(weights_bytes, "weights")?),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: Some(binding_size(scratch_bytes, "scratch")?),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: Some(binding_size(outputs_bytes, "outputs")?),
+                        },
+                        count: None,
+                    },
+                ],
+            }),
+        )
+    };
+    let memory_layout = make_layout(
+        "memory-layout",
+        memory_shape_bytes,
+        memory_inputs_bytes,
+        memory_weights_bytes,
+        memory_scratch_bytes,
+        memory_outputs_bytes,
+    )?;
+    let core_layout = make_layout(
+        "core-layout",
+        core_shape_bytes,
+        core_inputs_bytes,
+        core_weights_bytes,
+        core_scratch_bytes,
+        core_outputs_bytes,
+    )?;
+    let memory_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("memory-pipeline-layout"),
+        bind_group_layouts: &[&memory_layout],
+        push_constant_ranges: &[],
+    });
+    let core_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("core-pipeline-layout"),
+        bind_group_layouts: &[&core_layout],
+        push_constant_ranges: &[],
+    });
+    let make_memory_pipeline = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&memory_pipeline_layout),
+            module: &memory_shader,
+            entry_point: entry,
+        })
+    };
+    let make_core_pipeline = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&core_pipeline_layout),
+            module: &core_shader,
+            entry_point: entry,
+        })
+    };
+    let p_mem_source = make_memory_pipeline("fpm_source_main");
+    let p_mem_project = make_memory_pipeline("fpm_project_main");
+    let p_mem_scan = make_memory_pipeline("fpm_scan_main");
+    let p_mem_read = make_memory_pipeline("fpm_read_main");
+    let p_core_norm = make_core_pipeline("core_norm_main");
+    let p_core_local = make_core_pipeline("core_u_local_main");
+    let p_core_branch = make_core_pipeline("core_branch_main");
+    let p_core_h = make_core_pipeline("core_h_main");
+    let p_core_h_mean = make_core_pipeline("core_h_mean_main");
+    let p_core_mlp0 = make_core_pipeline("core_mlp0_main");
+    let p_core_raw = make_core_pipeline("core_raw_main");
+    let p_core_u_next = make_core_pipeline("core_u_next_main");
+
+    let memory_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("memory-bind"),
+        layout: &memory_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: memory_shape_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: memory_inputs_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: memory_weights_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: memory_scratch_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: memory_outputs_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let core_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("core-bind"),
+        layout: &core_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: core_shape_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: core_inputs_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: core_weights_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: core_scratch_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: core_outputs_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let read_seq_src_offset = bytes_len_f32(n3, "read_seq_src_offset")?;
+    let memory_read_dst_offset = bytes_len_f32(4 * n3, "memory_read_dst_offset")?;
+    let read_seq_bytes = bytes_len_f32(n3, "read_seq")?;
+
+    let dispatch_once = |encoder: &mut wgpu::CommandEncoder| {
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("memory-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &memory_bind, &[]);
+            pass.set_pipeline(&p_mem_source);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_mem_project);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_mem_scan);
+            pass.dispatch_workgroups(b, d.div_ceil(64), 1);
+            pass.set_pipeline(&p_mem_read);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(
+            &memory_outputs_buf,
+            read_seq_src_offset,
+            &core_inputs_buf,
+            memory_read_dst_offset,
+            read_seq_bytes,
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("core-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &core_bind, &[]);
+            pass.set_pipeline(&p_core_norm);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_local);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_branch);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_h);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_h_mean);
+            pass.dispatch_workgroups(b, d.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_mlp0);
+            pass.dispatch_workgroups((b * t).div_ceil(8), h.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_raw);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+            pass.set_pipeline(&p_core_u_next);
+            pass.dispatch_workgroups((b * t).div_ceil(8), d.div_ceil(8), 1);
+        }
+    };
+
+    let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("warmup"),
+    });
+    dispatch_once(&mut warmup);
+    queue.submit(Some(warmup.finish()));
+    device.poll(wgpu::Maintain::Wait);
+
+    let repeat = repeat.max(1);
+    let start = Instant::now();
+    for _ in 0..repeat {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("timed"),
+        });
+        dispatch_once(&mut encoder);
+        queue.submit(Some(encoder.finish()));
+    }
+    device.poll(wgpu::Maintain::Wait);
+    let elapsed = start.elapsed();
+    println!(
+        "core_step_wgpu_throughput repeat={} total_ms={:.4} avg_ms={:.4} scope=memory_scan_gpu_to_gpu_copy_core_refine_gpu_wait_no_cpu_copyback",
+        repeat,
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / repeat as f64,
+    );
+
+    let core_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("core-staging"),
+        size: core_outputs_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let memory_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("memory-staging"),
+        size: memory_outputs_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("copyback"),
+    });
+    encoder.copy_buffer_to_buffer(&core_outputs_buf, 0, &core_staging, 0, core_outputs_bytes);
+    encoder.copy_buffer_to_buffer(
+        &memory_outputs_buf,
+        0,
+        &memory_staging,
+        0,
+        memory_outputs_bytes,
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let core_slice = core_staging.slice(..);
+    let memory_slice = memory_staging.slice(..);
+    let (core_sender, core_receiver) = futures_intrusive::channel::shared::oneshot_channel();
+    let (memory_sender, memory_receiver) = futures_intrusive::channel::shared::oneshot_channel();
+    core_slice.map_async(wgpu::MapMode::Read, move |v| core_sender.send(v).unwrap());
+    memory_slice.map_async(wgpu::MapMode::Read, move |v| memory_sender.send(v).unwrap());
+    device.poll(wgpu::Maintain::Wait);
+    core_receiver
+        .receive()
+        .await
+        .context("core map receive")??;
+    memory_receiver
+        .receive()
+        .await
+        .context("memory map receive")??;
+    let core_mapped = core_slice.get_mapped_range();
+    let memory_mapped = memory_slice.get_mapped_range();
+    let u_next = bytemuck::cast_slice(&core_mapped).to_vec();
+    let memory_all: Vec<f32> = bytemuck::cast_slice(&memory_mapped).to_vec();
+    drop(core_mapped);
+    drop(memory_mapped);
+    core_staging.unmap();
+    memory_staging.unmap();
+    let memory_seq = memory_all[0..n3].to_vec();
+    let memory_read = memory_all[n3..2 * n3].to_vec();
+    Ok((u_next, memory_seq, memory_read))
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let fixture_dir = PathBuf::from(
+        args.next()
+            .unwrap_or_else(|| "../fixtures/fpm_core_iteration".into()),
+    );
+    let mut repeat = 3usize;
+    while let Some(arg) = args.next() {
+        if arg == "--repeat" {
+            repeat = args
+                .next()
+                .context("--repeat requires value")?
+                .parse()
+                .context("invalid repeat")?;
+        } else {
+            bail!("unknown argument {arg}");
+        }
+    }
+    let f = load_fixture(&fixture_dir)?;
+    println!(
+        "core_step_runner fixture={} seed={} batch={} seq_len={} d_model={} repeat={}",
+        fixture_dir.display(),
+        f.manifest.meta.seed,
+        f.manifest.meta.batch_size,
+        f.manifest.meta.seq_len,
+        f.manifest.meta.d_model,
+        repeat
+    );
+    let (u_next, memory_seq, memory_read) = pollster::block_on(run_wgpu(&f, repeat))?;
+    let ok_u = compare("wgpu_u_next", &u_next, &f.tensors["u_next"], 1e-4, 1e-3);
+    let ok_m = compare(
+        "wgpu_memory_seq",
+        &memory_seq,
+        &f.tensors["memory_seq"],
+        1e-4,
+        1e-3,
+    );
+    let ok_r = compare(
+        "wgpu_memory_read",
+        &memory_read,
+        &f.tensors["memory_read"],
+        1e-4,
+        1e-3,
+    );
+    if !(ok_u && ok_m && ok_r) {
+        bail!("core step validation failed");
+    }
+    Ok(())
+}

@@ -59,7 +59,7 @@ Fixture `B=8,T=128,D=128`:
 ```text
 wgpu_read_max_abs   ~= 2.98e-8
 wgpu_memory_max_abs ~= 6.71e-8
-avg dispatch timing ~= 4.57 ms
+avg dispatch timing ~= 5.02 ms
 scope               = encode_submit_gpu_wait_no_copyback
 ```
 
@@ -110,16 +110,39 @@ B=2,T=16,D=32:
 
 B=8,T=128,D=128:
   wgpu_u_next_max_abs ~= 1.01e-7
-  avg dispatch         ~= 8.27 ms
+  avg dispatch         ~= 12.96 ms
 ```
 
 This confirms that exact-GELU, branch normalization, dynamic channel scale,
 causal depthwise refinement, and DEQ update math match the Python reference.
 
-Next integration target:
+## Integrated Core Step Validation
+
+The integrated runner keeps `read_seq` on GPU:
 
 ```text
-WGSL memory_scan output read_seq -> WGSL core_refine memory_read input
+memory_scan WGSL -> GPU-to-GPU copy of read_seq -> core_refine WGSL
 ```
 
-That should be validated without CPU copyback between the two kernels.
+It only copies back after both kernels finish, for validation.
+
+Latest checks:
+
+```text
+B=2,T=16,D=32:
+  wgpu_u_next_max_abs     ~= 4.84e-8
+  wgpu_memory_seq_max_abs ~= 3.73e-8
+  wgpu_memory_read_max_abs~= 1.16e-8
+  avg dispatch            ~= 0.94 ms
+
+B=8,T=128,D=128:
+  wgpu_u_next_max_abs     ~= 1.08e-7
+  wgpu_memory_seq_max_abs ~= 7.45e-8
+  wgpu_memory_read_max_abs~= 3.35e-8
+  avg dispatch            ~= 16.54 ms
+  scope                   = memory_scan_gpu_to_gpu_copy_core_refine_gpu_wait_no_cpu_copyback
+```
+
+This validates the first GPU-only handoff boundary. The next migration target is
+one full DEQ solve step loop around this integrated core step, still behind the
+kernel lab and still compared against Python fixtures before trainer integration.
