@@ -91,3 +91,35 @@ avg dispatch      ~= 0.225 ms
 
 Do not replace this with tanh-approx GELU unless the Python reference is changed
 and revalidated as an explicit model change.
+
+## Core Refinement Validation
+
+The core refinement path is validated separately from memory scan. The fixture
+exports `memory_read` from Python, then WGSL computes only:
+
+```text
+u, proposal, x, context, memory_read -> u_next
+```
+
+Latest checks:
+
+```text
+B=2,T=16,D=32:
+  wgpu_u_next_max_abs ~= 4.84e-8
+  avg dispatch         ~= 0.65 ms
+
+B=8,T=128,D=128:
+  wgpu_u_next_max_abs ~= 1.01e-7
+  avg dispatch         ~= 8.27 ms
+```
+
+This confirms that exact-GELU, branch normalization, dynamic channel scale,
+causal depthwise refinement, and DEQ update math match the Python reference.
+
+Next integration target:
+
+```text
+WGSL memory_scan output read_seq -> WGSL core_refine memory_read input
+```
+
+That should be validated without CPU copyback between the two kernels.
